@@ -113,7 +113,18 @@ for the same structured input and stage rendering.
 Pass a JSON file with `--theme theme.json`. Omitted fields use the built-in
 preset, shown below. Text size is in pixels at 1080p, line spacing is a
 multiplier, and focus position is a fraction of the viewport height. A zero
-scroll duration switches between cues instantly.
+scroll duration switches between cues instantly. Enhanced LRC syllables and
+single-word lines in regular LRC rise from their start time over their inferred
+duration or `syllable_lift_duration_ms`, whichever is longer. They hold their
+position while the cue remains active and settle during the scroll transition.
+The lift is measured in pixels at the default text size of 72 at 1080p and
+scales with the actual text size. The easing is `ease_out`, `ease_in_out`, or `linear`. Set
+`syllable_lift_px` to zero to disable the lift. The web component also disables
+the lift when the browser requests reduced motion.
+
+The highlight sweeps through each timed span in reading order. It follows the
+span's timing and also works with the lift turned off. A single-word line
+with only a start timestamp reaches full brightness within 330 ms.
 
 ```json
 {
@@ -124,7 +135,10 @@ scroll duration switches between cues instantly.
   "inactive_color": "#76716a",
   "background": "#191815",
   "focus_position": 0.4,
-  "scroll_duration_ms": 250
+  "scroll_duration_ms": 250,
+  "syllable_lift_px": 3.6,
+  "syllable_lift_duration_ms": 1000,
+  "syllable_lift_easing": "ease_out"
 }
 ```
 

@@ -105,7 +105,7 @@ impl CanvasRenderer {
         })
     }
 
-    /// Returns the current time while scrolling, the next update time otherwise, or undefined.
+    /// Returns the current time during motion, the next update time otherwise, or undefined.
     #[wasm_bindgen(js_name = nextUpdateMs)]
     pub fn next_update_ms(&self, time_ms: f64) -> Result<Option<f64>, JsValue> {
         let time = playback_time(time_ms)?;

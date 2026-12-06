@@ -34,6 +34,7 @@ export class ArpeggioLyricsElement extends HTMLElement {
   #media = null;
   #connection;
   #view;
+  #motion;
   #resize;
   #intersection;
   #intersecting = true;
@@ -163,6 +164,8 @@ export class ArpeggioLyricsElement extends HTMLElement {
     this.#connection = new AbortController();
     const { signal } = this.#connection;
     this.ownerDocument.addEventListener("visibilitychange", this.#requestFrame, { signal });
+    this.#motion = this.#view.matchMedia("(prefers-reduced-motion: reduce)");
+    this.#motion.addEventListener("change", this.#requestFrame, { signal });
     this.#resize = new this.#view.ResizeObserver(this.#requestFrame);
     this.#resize.observe(this.#canvas);
     this.#intersecting = true;
@@ -243,8 +246,10 @@ export class ArpeggioLyricsElement extends HTMLElement {
     const scale = Math.min(this.#view.devicePixelRatio, 2, 1_280 / Math.max(clientWidth, clientHeight));
     const width = Math.max(1, Math.round(clientWidth * scale));
     const height = Math.max(1, Math.round(clientHeight * scale));
-    if (this.#attempt?.config !== this.#config || this.#attempt.width !== width || this.#attempt.height !== height) {
-      this.#attempt = { config: this.#config, width, height };
+    const reduceMotion = this.#motion.matches;
+    if (this.#attempt?.config !== this.#config || this.#attempt.width !== width
+        || this.#attempt.height !== height || this.#attempt.reduceMotion !== reduceMotion) {
+      this.#attempt = { config: this.#config, width, height, reduceMotion };
       void this.#build(this.#attempt, this.#connection);
     }
     if (!this.#applied) return;
@@ -293,7 +298,7 @@ export class ArpeggioLyricsElement extends HTMLElement {
   }
 
   async #build(attempt, connection) {
-    const { config, width, height } = attempt;
+    const { config, width, height, reduceMotion } = attempt;
     const { lyrics, layout, theme, fonts } = config;
     const isCurrent = () => this.#attempt === attempt && this.#config === config && this.#connection === connection;
     let phase = "connect";
@@ -310,7 +315,8 @@ export class ArpeggioLyricsElement extends HTMLElement {
         throw new TypeError("theme must be a settings object or null");
       }
       if (!Array.isArray(fonts)) throw new TypeError("fonts must be an array of Uint8Array values");
-      const themeJson = theme === null ? undefined : JSON.stringify(theme);
+      const effectiveTheme = reduceMotion ? { ...theme, syllable_lift_px: 0 } : theme;
+      const themeJson = effectiveTheme === null ? undefined : JSON.stringify(effectiveTheme);
       if (!isCurrent()) return;
       phase = "layout";
       renderer = wasm.CanvasRenderer.fromLyrics(this.#canvas, width, height, lyricsJson, layout, themeJson, fonts);

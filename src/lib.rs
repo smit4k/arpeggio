@@ -8,4 +8,4 @@ mod wasm;
 
 pub use lrc::{Cue, Diagnostic, Lyric, LyricError, Syllable, Timeline};
 pub use renderer::{CueBounds, Frame, Layout, RenderError, Renderer, Viewport};
-pub use theme::Theme;
+pub use theme::{Easing, Theme};

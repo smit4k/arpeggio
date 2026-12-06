@@ -1,5 +1,39 @@
 use serde::{Deserialize, Serialize};
 
+/// Easing applied to the upward motion of a syllable lift.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Easing {
+    Linear,
+    EaseInOut,
+    #[default]
+    EaseOut,
+}
+
+impl Easing {
+    pub(crate) fn sample(self, t: f32) -> f32 {
+        match self {
+            Self::Linear => t,
+            Self::EaseInOut => t * t * (3.0 - 2.0 * t),
+            Self::EaseOut if t == 0.0 || t == 1.0 => t,
+            Self::EaseOut => {
+                // CSS ease-out is cubic-bezier(0, 0, 0.58, 1). Solve its x coordinate first.
+                let (mut low, mut high) = (0.0, 1.0);
+                for _ in 0..12 {
+                    let u = (low + high) * 0.5;
+                    if u * u * (1.74 * (1.0 - u) + u) < t {
+                        low = u;
+                    } else {
+                        high = u;
+                    }
+                }
+                let u = (low + high) * 0.5;
+                u * u * (3.0 - 2.0 * u)
+            }
+        }
+    }
+}
+
 /// Shared theme settings. Omitted JSON fields use the built-in preset.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -17,6 +51,13 @@ pub struct Theme {
     pub focus_position: f32,
     /// Transition duration in milliseconds. Set to zero for instant scrolling.
     pub scroll_duration_ms: u32,
+    /// Lift in pixels at the default text size of 72. Scales with text size and viewport height.
+    /// Set to zero to disable the lift.
+    pub syllable_lift_px: f32,
+    /// Minimum rise time in milliseconds. Longer syllables rise for their full duration.
+    /// Zero disables the lift.
+    pub syllable_lift_duration_ms: u32,
+    pub syllable_lift_easing: Easing,
 }
 
 impl Default for Theme {
@@ -30,6 +71,9 @@ impl Default for Theme {
             background: "#191815".into(),
             focus_position: 0.4,
             scroll_duration_ms: 250,
+            syllable_lift_px: 3.6,
+            syllable_lift_duration_ms: 1000,
+            syllable_lift_easing: Easing::default(),
         }
     }
 }
