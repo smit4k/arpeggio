@@ -23,10 +23,41 @@ const mediaEvents = [
   "timeupdate", "error",
 ];
 
+const maxMilliseconds = 4_294_967_295;
+const cssSettings = [
+  ["disable_richsync", "disable-richsync"],
+  ["hide_credits", "hide-credits"],
+  ["long_word_threshold_ms", "long-word-threshold", 0, maxMilliseconds, true],
+  ["long_word_wrap_threshold", "long-word-wrap-threshold", 0, maxMilliseconds, true],
+  ["line_synced_animation_delay_ms", "line-synced-animation-delay", 0, maxMilliseconds, true],
+  ["swipe_lead_ratio", "swipe-lead-ratio", 0, 1],
+  ["swipe_duration_ratio", "swipe-duration-ratio", 0, Number.MAX_VALUE],
+  ["lyric_ending_threshold_s", "lyric-ending-threshold-s", 0, Number.MAX_VALUE],
+  ["early_scroll_consider_s", "early-scroll-consider-s", 0, Number.MAX_VALUE],
+  ["passive_scroll_enabled", "passive-scroll-enabled"],
+  ["passive_scroll_seconds_per_line", "passive-scroll-seconds-per-line", 0.001, maxMilliseconds],
+];
+
+function cssScrollMs(delay) {
+  const ms = Number(/^(\S+)s,\s*0s$/.exec(delay)?.[1]) * 1_000;
+  return ms >= 0 && ms <= maxMilliseconds ? Math.round(ms) : undefined;
+}
+
+function cssColorHex(value) {
+  const channels = /^color\(srgb (.+)\)$/.exec(value)?.[1];
+  if (!channels) return undefined;
+  const [red, green, blue, alpha = 1] = channels.split(/[\s/]+/);
+  const hex = [red, green, blue, alpha].map((channel) =>
+    Math.round(Math.max(0, Math.min(1, channel === "none" ? 0 : Number(channel))) * 255)
+      .toString(16).padStart(2, "0"));
+  if (hex[3] === "ff") hex.pop();
+  return `#${hex.join("")}`;
+}
+
 export class ArpeggioLyricsElement extends HTMLElement {
   static observedAttributes = ["source", "layout", "current-time", "playing"];
 
-  #config = { lyrics: null, theme: null, fonts: [], layout: "scroll" };
+  #config = { lyrics: null, songwriters: null, theme: null, fonts: [], layout: "scroll" };
   #source = null;
   #host = {};
   #manualTime = 0;
@@ -40,6 +71,10 @@ export class ArpeggioLyricsElement extends HTMLElement {
   #intersecting = true;
   #raf = 0;
   #timer = 0;
+  #themeTimer;
+  #themeColors;
+  #themeTiming;
+  #cssTheme = {};
   #attempt;
   #applied;
   #loaded;
@@ -69,6 +104,14 @@ export class ArpeggioLyricsElement extends HTMLElement {
         :host { display: block; position: relative; }
         canvas, .cues { position: absolute; inset: 0; width: 100%; height: 100%; }
         canvas { display: block; pointer-events: none; }
+        [data-theme="active_color"] { background-color: color(from var(--arpeggio-active-color) srgb r g b / alpha); }
+        [data-theme="inactive_color"] { background-color: color(from var(--arpeggio-inactive-color) srgb r g b / alpha); }
+        [data-theme="background"] { background-color: color(from var(--arpeggio-background) srgb r g b / alpha); }
+        .theme-timing {
+          scale: calc(var(--arpeggio-target-scroll-pos-ratio) + 0);
+          /* The second delay distinguishes an explicit zero from the initial value. */
+          transition-delay: var(--arpeggio-line-scroll-duration), 0s;
+        }
         .cues { pointer-events: none; }
         button {
           appearance: none;
@@ -84,15 +127,23 @@ export class ArpeggioLyricsElement extends HTMLElement {
         button:not(:disabled):hover { background: #ffffff12; }
         button:focus-visible { outline: 2px solid Highlight; outline-offset: -2px; }
       </style>
+      <span data-theme="active_color" hidden></span>
+      <span data-theme="inactive_color" hidden></span>
+      <span data-theme="background" hidden></span>
+      <span class="theme-timing" hidden></span>
       <canvas part="canvas" aria-hidden="true"></canvas>
       <div class="cues" role="group" aria-label="Seek by lyric" tabindex="-1"></div>
     `;
+    this.#themeColors = shadow.querySelectorAll("[data-theme]");
+    this.#themeTiming = shadow.querySelector(".theme-timing");
     this.#canvas = shadow.querySelector("canvas");
     this.#controls = shadow.querySelector(".cues");
   }
 
   get lyrics() { return this.#config.lyrics; }
   set lyrics(value) { this.#configure("lyrics", value); }
+  get songwriters() { return this.#config.songwriters; }
+  set songwriters(value) { this.#configure("songwriters", value ?? null); }
   get theme() { return this.#config.theme; }
   set theme(value) { this.#configure("theme", value); }
   get fonts() { return this.#config.fonts; }
@@ -148,7 +199,7 @@ export class ArpeggioLyricsElement extends HTMLElement {
   }
 
   connectedCallback() {
-    for (const property of ["lyrics", "theme", "fonts", "layout", "source", "currentTime", "playing", "host"]) {
+    for (const property of ["lyrics", "songwriters", "theme", "fonts", "layout", "source", "currentTime", "playing", "host"]) {
       if (Object.hasOwn(this, property)) {
         const value = this[property];
         delete this[property];
@@ -174,6 +225,10 @@ export class ArpeggioLyricsElement extends HTMLElement {
       this.#requestFrame();
     });
     this.#intersection.observe(this);
+    // Stylesheet edits and media query changes can occur without a DOM mutation.
+    this.#themeTimer = this.#view.setInterval(() => {
+      if (this.#attempt && !this.ownerDocument.hidden && this.#readCssTheme()) this.#requestFrame();
+    }, 250);
     this.#bindMedia();
   }
 
@@ -185,6 +240,7 @@ export class ArpeggioLyricsElement extends HTMLElement {
     this.#setMedia(null);
     this.#view?.cancelAnimationFrame(this.#raf);
     this.#view?.clearTimeout(this.#timer);
+    this.#view?.clearInterval(this.#themeTimer);
     this.#raf = this.#timer = 0;
     this.#attempt = undefined;
     this.#clear();
@@ -230,6 +286,32 @@ export class ArpeggioLyricsElement extends HTMLElement {
     this.#raf ||= this.#view.requestAnimationFrame(this.#draw);
   };
 
+  #readCssTheme() {
+    const timing = this.#view.getComputedStyle(this.#themeTiming);
+    const focus = Number(timing.scale || NaN);
+    const duration = timing.getPropertyValue("--arpeggio-line-scroll-duration").trim();
+    const theme = {
+      focus_position: focus >= 0 && focus <= 1 ? focus : undefined,
+      scroll_duration_ms: cssScrollMs(timing.transitionDelay),
+      scrollFormula: /\bdistance\b/.test(duration) ? duration : undefined,
+    };
+    for (const [field, name, min, max, integer] of cssSettings) {
+      const value = timing.getPropertyValue(`--arpeggio-${name}`).trim();
+      if (min === undefined) {
+        theme[field] = value === "true" ? true : value === "false" ? false : undefined;
+      } else {
+        const number = /^[+-]?(?:\d*\.\d+|\d+)(?:e[+-]?\d+)?$/i.test(value) ? Number(value) : NaN;
+        theme[field] = number >= min && number <= max && (!integer || Number.isInteger(number)) ? number : undefined;
+      }
+    }
+    for (const swatch of this.#themeColors) {
+      theme[swatch.dataset.theme] = cssColorHex(this.#view.getComputedStyle(swatch).backgroundColor);
+    }
+    if (Object.keys(theme).every((field) => theme[field] === this.#cssTheme[field])) return false;
+    this.#cssTheme = theme;
+    return true;
+  }
+
   #draw = () => {
     this.#raf = this.#timer = 0;
     const { clientWidth, clientHeight } = this.#canvas;
@@ -247,9 +329,11 @@ export class ArpeggioLyricsElement extends HTMLElement {
     const width = Math.max(1, Math.round(clientWidth * scale));
     const height = Math.max(1, Math.round(clientHeight * scale));
     const reduceMotion = this.#motion.matches;
-    if (this.#attempt?.config !== this.#config || this.#attempt.width !== width
+    if (this.#attempt?.config !== this.#config) this.#readCssTheme();
+    if (this.#attempt?.config !== this.#config || this.#attempt.cssTheme !== this.#cssTheme
+        || this.#attempt.width !== width
         || this.#attempt.height !== height || this.#attempt.reduceMotion !== reduceMotion) {
-      this.#attempt = { config: this.#config, width, height, reduceMotion };
+      this.#attempt = { config: this.#config, cssTheme: this.#cssTheme, width, height, reduceMotion };
       void this.#build(this.#attempt, this.#connection);
     }
     if (!this.#applied) return;
@@ -298,9 +382,10 @@ export class ArpeggioLyricsElement extends HTMLElement {
   }
 
   async #build(attempt, connection) {
-    const { config, width, height, reduceMotion } = attempt;
-    const { lyrics, layout, theme, fonts } = config;
-    const isCurrent = () => this.#attempt === attempt && this.#config === config && this.#connection === connection;
+    const { config, cssTheme, width, height, reduceMotion } = attempt;
+    const { lyrics, songwriters, layout, theme, fonts } = config;
+    const isCurrent = () => this.#attempt === attempt && this.#config === config
+      && this.#cssTheme === cssTheme && this.#connection === connection;
     let phase = "connect";
     let renderer;
     try {
@@ -308,6 +393,9 @@ export class ArpeggioLyricsElement extends HTMLElement {
       if (!isCurrent()) return;
       phase = "lyrics";
       if (!Array.isArray(lyrics)) throw new TypeError("lyrics must be an array or null");
+      if (songwriters !== null && typeof songwriters !== "string") {
+        throw new TypeError("songwriters must be a string or null");
+      }
       const lyricsJson = JSON.stringify(lyrics);
       if (!lyricsJson) throw new TypeError("lyrics must serialize as an array");
       phase = "theme";
@@ -316,24 +404,51 @@ export class ArpeggioLyricsElement extends HTMLElement {
       }
       if (!Array.isArray(fonts)) throw new TypeError("fonts must be an array of Uint8Array values");
       const effectiveTheme = reduceMotion ? { ...theme, syllable_lift_px: 0 } : theme;
-      const themeJson = effectiveTheme === null ? undefined : JSON.stringify(effectiveTheme);
+      let themeJson = effectiveTheme === null ? undefined : JSON.stringify(effectiveTheme);
+      const { scrollFormula, ...cssDefaults } = cssTheme;
+      let durationForDistance;
+      if (scrollFormula || Object.values(cssDefaults).some((value) => value !== undefined)) {
+        const settings = themeJson === undefined ? {} : JSON.parse(themeJson);
+        if (settings && typeof settings === "object" && !Array.isArray(settings)) {
+          themeJson = JSON.stringify({ ...cssDefaults, ...settings });
+          if (scrollFormula && settings.scroll_duration_ms === undefined
+              && settings.scroll_duration_per_line_ms === undefined) {
+            const durations = new Map();
+            durationForDistance = (distance) => {
+              if (!durations.has(distance)) {
+                const { style } = this.#themeTiming;
+                try {
+                  style.transitionDelay = `${scrollFormula.replace(/\bdistance\b/g, String(distance))}, 0s`;
+                  durations.set(distance, cssScrollMs(this.#view.getComputedStyle(this.#themeTiming).transitionDelay));
+                } finally {
+                  style.removeProperty("transition-delay");
+                }
+              }
+              return durations.get(distance);
+            };
+          }
+        }
+      }
       if (!isCurrent()) return;
       phase = "layout";
-      renderer = wasm.CanvasRenderer.fromLyrics(this.#canvas, width, height, lyricsJson, layout, themeJson, fonts);
+      renderer = wasm.CanvasRenderer.fromLyrics(this.#canvas, width, height, lyricsJson, layout, themeJson, fonts,
+        songwriters ?? undefined, durationForDistance);
       const previous = this.#applied;
       const newLyrics = previous?.config.lyrics !== lyrics;
+      const credits = renderer.creditsLabel();
+      const newCredits = previous?.credits !== credits;
       let info = previous?.info;
-      if (newLyrics) {
-        const { cues } = JSON.parse(renderer.timelineJson());
+      if (newLyrics || newCredits) {
+        const { cues, unsynced } = JSON.parse(renderer.timelineJson());
         const lineCount = cues.reduce((count, cue) => count + cue.lines.length, 0);
         const timed = JSON.parse(lyricsJson).some((line) => line.text.trim() && line.syllables?.length);
-        info = { lineCount, syncType: timed ? "syllable" : lineCount ? "line" : "none" };
-        this.#buildButtons(cues);
+        info = { lineCount, syncType: timed ? "syllable" : lineCount && !unsynced ? "line" : "none" };
+        this.#buildButtons(cues, unsynced, credits);
       }
-      this.#applied = { config, renderer, info };
+      this.#applied = { config, renderer, info, credits };
       previous?.renderer.free();
       for (const recovered of ["connect", "lyrics", "theme", "layout"]) this.#errors.delete(recovered);
-      if (newLyrics || previous.config.theme !== theme || previous.config.fonts !== fonts) {
+      if (newLyrics || newCredits || previous.config.theme !== theme || previous.config.fonts !== fonts) {
         this.#loaded = { ...info };
       }
       this.#requestFrame();
@@ -357,13 +472,14 @@ export class ArpeggioLyricsElement extends HTMLElement {
     this.#setStageBox(null);
   }
 
-  #buildButtons(cues) {
+  #buildButtons(cues, unsynced = false, credits) {
     if (this.shadowRoot.activeElement?.localName === "button") this.#controls.focus({ preventScroll: true });
     this.#buttons.clear();
     this.#visible.clear();
     this.#active = null;
     this.#bounds = [];
     const fragment = this.ownerDocument.createDocumentFragment();
+    if (credits) cues.push({ lines: [credits], credits: true });
     for (const [index, cue] of cues.entries()) {
       if (!cue.lines.length) continue;
       const button = this.ownerDocument.createElement("button");
@@ -371,7 +487,11 @@ export class ArpeggioLyricsElement extends HTMLElement {
       button.setAttribute("part", "cue");
       button.setAttribute("aria-label", cue.lines.join(" / "));
       button.hidden = true;
-      button.addEventListener("click", () => this.#seek(Math.max(0, cue.time_ms / 1_000)));
+      if (unsynced || cue.credits) {
+        button.dataset.static = "";
+      } else {
+        button.addEventListener("click", () => this.#seek(Math.max(0, cue.time_ms / 1_000)));
+      }
       this.#buttons.set(index, button);
       fragment.append(button);
     }
@@ -393,8 +513,9 @@ export class ArpeggioLyricsElement extends HTMLElement {
       button.style.top = `${box.y}px`;
       button.style.width = `${box.width}px`;
       button.style.height = `${box.height}px`;
-      if (!canSeek && this.shadowRoot.activeElement === button) this.#controls.focus({ preventScroll: true });
-      button.disabled = !canSeek;
+      const disabled = !canSeek || Object.hasOwn(button.dataset, "static");
+      if (disabled && this.shadowRoot.activeElement === button) this.#controls.focus({ preventScroll: true });
+      button.disabled = disabled;
       button.hidden = false;
       visible.add(cue);
     }

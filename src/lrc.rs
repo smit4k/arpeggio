@@ -9,7 +9,7 @@ const MAX_EXACT_MS: i64 = (1 << 53) - 1;
 /// One event. All its lines come into focus together. Empty events clear the highlight.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Cue {
-    /// Offset-adjusted milliseconds from the start of playback. May be negative.
+    /// Offset-adjusted milliseconds from the start of playback, or the ordinal for untimed lyrics.
     pub time_ms: i64,
     pub lines: Vec<String>,
 }
@@ -57,14 +57,37 @@ pub struct Diagnostic {
 pub struct Timeline {
     pub title: Option<String>,
     pub artist: Option<String>,
+    pub songwriters: Option<String>,
     pub offset_ms: i32,
     pub diagnostics: Vec<Diagnostic>,
     cues: Vec<Cue>,
     syllables: BTreeMap<(usize, usize), Vec<Syllable>>,
     ends: BTreeMap<usize, i64>,
+    unsynced: bool,
 }
 
 impl Timeline {
+    /// Builds an ordered view of lyrics without playback timestamps.
+    pub fn from_unsynced(lines: Vec<String>) -> Self {
+        Self {
+            unsynced: true,
+            cues: lines
+                .into_iter()
+                .filter(|line| !line.trim().is_empty())
+                .enumerate()
+                .map(|(index, line)| Cue {
+                    time_ms: index as i64,
+                    lines: vec![line],
+                })
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    pub fn is_unsynced(&self) -> bool {
+        self.unsynced
+    }
+
     /// Builds a timeline from parser-independent lines. Blank groups mark instrumental breaks.
     pub fn from_lyrics(mut lyrics: Vec<Lyric>) -> Result<Self, LyricError> {
         lyrics.sort_by_key(|lyric| lyric.start_ms);
@@ -124,6 +147,7 @@ impl Timeline {
     pub fn parse(source: &str) -> Self {
         let mut timeline = Self::default();
         let mut cues = BTreeMap::<_, Vec<_>>::new();
+        let mut untimed = Vec::new();
 
         for (index, raw) in source.trim_start_matches('\u{feff}').lines().enumerate() {
             let mut text = raw.trim();
@@ -149,6 +173,7 @@ impl Timeline {
                 match key.to_ascii_lowercase().as_str() {
                     "ti" => timeline.title = Some(value.trim().to_owned()),
                     "ar" => timeline.artist = Some(value.trim().to_owned()),
+                    "au" => timeline.songwriters = Some(value.trim().to_owned()),
                     "offset" => match value.trim().parse() {
                         Ok(offset) => timeline.offset_ms = offset,
                         Err(_) => warn("invalid offset"),
@@ -177,6 +202,9 @@ impl Timeline {
             let Some(&start) = times.first() else {
                 if text == raw.trim() {
                     warn("expected a time tag");
+                    if !text.starts_with('[') {
+                        untimed.push(text.to_owned());
+                    }
                 }
                 continue;
             };
@@ -191,6 +219,12 @@ impl Timeline {
             }
         }
 
+        if cues.is_empty() && !untimed.is_empty() && timeline.diagnostics.len() == untimed.len() {
+            timeline.diagnostics.clear();
+            let untimed = Self::from_unsynced(untimed);
+            timeline.unsynced = true;
+            timeline.cues = untimed.cues;
+        }
         for (cue_index, (time, lines)) in cues.into_iter().enumerate() {
             let lines = lines
                 .into_iter()
@@ -229,6 +263,24 @@ impl Timeline {
             .fold(start, i64::max)
     }
 
+    pub fn credits_time_ms(&self) -> i64 {
+        self.cues.len().checked_sub(1).map_or(0, |last| {
+            if self.unsynced {
+                return self.cues.len() as i64;
+            }
+            self.end_ms(last)
+                .unwrap_or_else(|| self.last_lyric_timestamp(last) + LYRIC_TAIL_MS)
+        })
+    }
+
+    pub(crate) fn credits_label(&self) -> Option<String> {
+        self.songwriters
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(|name| format!("Written by {name}"))
+    }
+
     /// Returns the inline timings for one line in a cue, if supplied.
     pub fn syllables(&self, cue_index: usize, line_index: usize) -> &[Syllable] {
         self.syllables
@@ -238,6 +290,9 @@ impl Timeline {
 
     /// The standalone video's length, including two seconds after the last timestamp.
     pub fn silent_duration(&self) -> Option<Duration> {
+        if self.unsynced {
+            return None;
+        }
         let last_cue = self.cues.last()?.time_ms;
         let last_time = self
             .syllables
@@ -319,6 +374,18 @@ fn parse_time(tag: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_lyrics_keep_line_order_and_songwriter_metadata() {
+        let timeline = Timeline::parse("[au:Writer Name]\nFirst line\n\nSecond line\n");
+        assert!(timeline.is_unsynced());
+        assert_eq!(timeline.songwriters.as_deref(), Some("Writer Name"));
+        assert!(timeline.diagnostics.is_empty());
+        assert_eq!(timeline.cues()[0].lines, ["First line"]);
+        assert_eq!(timeline.cues()[1].lines, ["Second line"]);
+        assert_eq!(timeline.silent_duration(), None);
+        assert!(!Timeline::parse("[00:72]Invalid").is_unsynced());
+    }
 
     #[test]
     fn structured_lyrics_sort_groups_and_preserve_preroll_breaks_and_spans() {

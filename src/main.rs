@@ -56,9 +56,10 @@ fn main() -> Result<()> {
     for warning in &timeline.diagnostics {
         eprintln!("{}:{}: {}", lrc.display(), warning.line, warning.message);
     }
-    let silent_duration = timeline
-        .silent_duration()
-        .context("LRC has no usable timestamps")?;
+    ensure!(
+        !timeline.cues().is_empty(),
+        "LRC has no usable lyrics or timestamps"
+    );
     let theme = match theme {
         Some(path) => {
             let data = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
@@ -71,16 +72,36 @@ fn main() -> Result<()> {
         .map(|path| fs::read(path).with_context(|| format!("reading {}", path.display())))
         .collect::<Result<Vec<_>>>()?;
     let audio = audio.map(std::path::absolute).transpose()?;
-    let duration = audio
-        .as_deref()
-        .map(audio_duration)
-        .transpose()?
-        .unwrap_or(silent_duration);
+    let renderer = Renderer::new(&timeline, VIEWPORT, &theme, fonts)?;
+    let credits = theme.hide_credits == Some(false)
+        && timeline
+            .songwriters
+            .as_deref()
+            .is_some_and(|name| !name.trim().is_empty());
+    let duration = if let Some(path) = audio.as_deref() {
+        audio_duration(path)?
+    } else if timeline.is_unsynced() {
+        let lines = timeline.cues().len() + usize::from(credits);
+        let ms = theme
+            .passive_scroll_ms()
+            .map_or(2_000.0, |ms| ms * lines as f64);
+        Duration::try_from_secs_f64(ms / 1_000.0)?
+    } else {
+        let duration = timeline
+            .silent_duration()
+            .context("LRC has no usable timestamps")?;
+        if credits {
+            duration.max(Duration::from_millis(
+                (timeline.credits_time_ms() + 2_000).max(0) as u64,
+            ))
+        } else {
+            duration
+        }
+    };
     ensure!(
         !duration.is_zero(),
         "LRC ends before a silent video can start"
     );
-    let renderer = Renderer::new(&timeline, VIEWPORT, &theme, fonts)?;
     export(renderer, &timeline, duration, audio.as_deref(), &output)
 }
 

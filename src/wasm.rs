@@ -1,11 +1,24 @@
 use std::time::Duration;
 
-use js_sys::{Array, Uint8Array, Uint8ClampedArray};
-use serde::Serialize;
+use js_sys::{Array, Function, Uint8Array, Uint8ClampedArray};
+use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, ImageData};
 
 use crate::{Cue, Diagnostic, Layout, Lyric, Renderer, Theme, Timeline, Viewport};
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct UntimedLyric {
+    text: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum LyricsInput {
+    Timed(Vec<Lyric>),
+    Untimed(Vec<UntimedLyric>),
+}
 
 /// Paints shared Rust lyric frames to a canvas using a clock supplied by the caller.
 #[wasm_bindgen]
@@ -37,11 +50,16 @@ impl CanvasRenderer {
             Layout::Scroll,
             theme_json,
             fonts,
+            None,
         )
     }
 
-    /// Builds a scroll or stage renderer from a JSON array of structured lyric lines.
+    /// Builds a scroll or stage renderer from a JSON array of timed or untimed lines.
     #[wasm_bindgen(js_name = fromLyrics)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the existing JS arguments and append optional inputs"
+    )]
     pub fn from_lyrics(
         canvas: HtmlCanvasElement,
         width: u32,
@@ -50,9 +68,17 @@ impl CanvasRenderer {
         layout: &str,
         theme_json: Option<String>,
         fonts: Option<Array>,
+        songwriters: Option<String>,
+        scroll_duration: Option<Function>,
     ) -> Result<CanvasRenderer, JsValue> {
         let lyrics = serde_json::from_str(lyrics_json).map_err(lyrics_error)?;
-        let timeline = Timeline::from_lyrics(lyrics).map_err(lyrics_error)?;
+        let mut timeline = match lyrics {
+            LyricsInput::Timed(lines) => Timeline::from_lyrics(lines).map_err(lyrics_error)?,
+            LyricsInput::Untimed(lines) => {
+                Timeline::from_unsynced(lines.into_iter().map(|line| line.text).collect())
+            }
+        };
+        timeline.songwriters = songwriters;
         let layout = match layout {
             "scroll" => Layout::Scroll,
             "stage" => Layout::Stage,
@@ -65,6 +91,7 @@ impl CanvasRenderer {
             layout,
             theme_json,
             fonts,
+            scroll_duration,
         )
     }
 
@@ -105,6 +132,15 @@ impl CanvasRenderer {
         })
     }
 
+    /// Returns the label for the optional songwriter credits cue.
+    #[wasm_bindgen(js_name = creditsLabel)]
+    pub fn credits_label(&self) -> Option<String> {
+        self.renderer
+            .has_credits()
+            .then(|| self.timeline.credits_label())
+            .flatten()
+    }
+
     /// Returns the current time during motion, the next update time otherwise, or undefined.
     #[wasm_bindgen(js_name = nextUpdateMs)]
     pub fn next_update_ms(&self, time_ms: f64) -> Result<Option<f64>, JsValue> {
@@ -127,12 +163,18 @@ impl CanvasRenderer {
             artist: Option<&'a str>,
             cues: &'a [Cue],
             diagnostics: &'a [Diagnostic],
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            unsynced: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            credits: Option<String>,
         }
         serde_json::to_string(&Song {
             title: self.timeline.title.as_deref(),
             artist: self.timeline.artist.as_deref(),
             cues: self.timeline.cues(),
             diagnostics: &self.timeline.diagnostics,
+            unsynced: self.timeline.is_unsynced(),
+            credits: self.credits_label(),
         })
         .map_err(js_error)
     }
@@ -146,6 +188,7 @@ impl CanvasRenderer {
         layout: Layout,
         theme_json: Option<String>,
         fonts: Option<Array>,
+        scroll_duration: Option<Function>,
     ) -> Result<Self, JsValue> {
         let theme = match theme_json {
             Some(json) => serde_json::from_str(&json).map_err(theme_error)?,
@@ -161,11 +204,31 @@ impl CanvasRenderer {
                 })
                 .collect::<Result<Vec<_>, _>>()
         })?;
-        let renderer = Renderer::new_with_layout(&timeline, viewport, &theme, fonts, layout)
-            .map_err(|error| match error {
-                crate::RenderError::Viewport => js_error(error),
-                _ => theme_error(error),
-            })?;
+        let duration_for_distance = scroll_duration.as_ref().map(|function| {
+            move |distance: usize| {
+                let duration = function
+                    .call1(&JsValue::UNDEFINED, &JsValue::from_f64(distance as f64))
+                    .ok()?
+                    .as_f64()?;
+                (0.0..=f64::from(u32::MAX))
+                    .contains(&duration)
+                    .then(|| duration.round() as u32)
+            }
+        });
+        let renderer = Renderer::with_scroll_duration(
+            &timeline,
+            viewport,
+            &theme,
+            fonts,
+            layout,
+            duration_for_distance
+                .as_ref()
+                .map(|resolve| resolve as &dyn Fn(usize) -> Option<u32>),
+        )
+        .map_err(|error| match error {
+            crate::RenderError::Viewport => js_error(error),
+            _ => theme_error(error),
+        })?;
         let context = canvas
             .get_context("2d")?
             .ok_or_else(|| js_error("could not open a 2D canvas context"))?
@@ -196,36 +259,51 @@ impl CanvasRenderer {
 pub fn parse_lrc_json(source: &str) -> Result<String, JsValue> {
     #[derive(Serialize)]
     struct Song<'a> {
-        lyrics: Vec<Lyric>,
+        lyrics: LyricsInput,
         title: Option<&'a str>,
         artist: Option<&'a str>,
         diagnostics: &'a [Diagnostic],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        songwriters: Option<&'a str>,
     }
     let timeline = Timeline::parse(source);
-    let mut lyrics = Vec::new();
-    for (index, cue) in timeline.cues().iter().enumerate() {
-        if cue.lines.is_empty() {
-            lyrics.push(Lyric {
-                text: String::new(),
-                start_ms: cue.time_ms,
-                end_ms: None,
-                syllables: Vec::new(),
-            });
+    let lyrics = if timeline.is_unsynced() {
+        LyricsInput::Untimed(
+            timeline
+                .cues()
+                .iter()
+                .flat_map(|cue| cue.lines.iter().cloned())
+                .map(|text| UntimedLyric { text })
+                .collect(),
+        )
+    } else {
+        let mut lyrics = Vec::new();
+        for (index, cue) in timeline.cues().iter().enumerate() {
+            if cue.lines.is_empty() {
+                lyrics.push(Lyric {
+                    text: String::new(),
+                    start_ms: cue.time_ms,
+                    end_ms: None,
+                    syllables: Vec::new(),
+                });
+            }
+            for (line, text) in cue.lines.iter().enumerate() {
+                lyrics.push(Lyric {
+                    text: text.clone(),
+                    start_ms: cue.time_ms,
+                    end_ms: None,
+                    syllables: timeline.syllables(index, line).to_vec(),
+                });
+            }
         }
-        for (line, text) in cue.lines.iter().enumerate() {
-            lyrics.push(Lyric {
-                text: text.clone(),
-                start_ms: cue.time_ms,
-                end_ms: None,
-                syllables: timeline.syllables(index, line).to_vec(),
-            });
-        }
-    }
+        LyricsInput::Timed(lyrics)
+    };
     serde_json::to_string(&Song {
         lyrics,
         title: timeline.title.as_deref(),
         artist: timeline.artist.as_deref(),
         diagnostics: &timeline.diagnostics,
+        songwriters: timeline.songwriters.as_deref(),
     })
     .map_err(js_error)
 }

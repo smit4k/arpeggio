@@ -1,6 +1,6 @@
 # Arpeggio
 
-Arpeggio renders timed lyrics from UTF-8 LRC files to 1080p60 H.264 MP4. Install
+Arpeggio renders lyrics from UTF-8 LRC or plain text to 1080p60 H.264 MP4. Install
 Rust and FFmpeg with the `libx264` encoder. Audio export also needs `ffprobe`.
 
 ```sh
@@ -19,6 +19,10 @@ LRC title and artist tags are written to the MP4 metadata. A positive
 `[offset:...]` brings cues forward by that many milliseconds. Lyrics at the
 same time are highlighted together. A timestamp with no text clears the
 highlight unless there are also lyrics at that time.
+An `[au:...]` tag supplies songwriter credits. To render those credits, set
+`hide_credits` to `false` in the theme. For untimed lyrics, the silent export
+lasts two seconds by default or one configured interval per line with passive
+scrolling enabled.
 
 Lyrics are left-aligned. Enhanced LRC uses inline timestamps such as
 `[00:01.40]<00:01.40>Fol<00:01.56>low`. The line comes into focus at its
@@ -65,8 +69,9 @@ the asynchronous `parseLrc(text)` helper.
 
   const view = document.getElementById("lyrics");
   const response = await fetch("./song.lrc");
-  view.lyrics = (await parseLrc(await response.text())).lyrics;
-  view.theme = { active_color: "#f4f3ff", focus_position: 0.43 };
+  const song = await parseLrc(await response.text());
+  view.lyrics = song.lyrics;
+  view.songwriters = song.songwriters;
 </script>
 ```
 
@@ -76,6 +81,10 @@ Assign an array directly to use your own parser. Each line has `text`, an intege
 form one cue and share any explicit end. A cue with only blank text clears the
 highlight. Assign `[]` to clear the song or `null` to make the view idle. Replace
 the array or theme object when changing it.
+
+For untimed lyrics, pass an array of `{ text }` lines. The scroll layout shows
+them in order, and the stage layout stays transparent. Set `songwriters` to a
+string to supply credits from your own parser.
 
 Set `source` to a selector or an audio or video element. Selectors resolve in the
 element's DOM root when it connects or the property is assigned. Read the resolved
@@ -92,8 +101,8 @@ whichever comes first. A final stage cue without an explicit end clears two seco
 after its last lyric timestamp. In the default `scroll` layout, visible cues follow
 the clock with the theme's scroll motion.
 
-- `theme` takes a partial [theme](#theme) object. Set it to `null` to restore the
-  defaults. Pass extra font files as `Uint8Array` values in `fonts`.
+- `theme` takes a partial [theme](#theme) object. Set it to `null` to clear the
+  JavaScript overrides. Pass extra font files as `Uint8Array` values in `fonts`.
 - `host` accepts `isVisible()`, `seek(timeS)`, and `onStageLayout(box)` overrides.
   A cue button seeks the bound media or sets the manual clock by default.
 - The read-only `renderer` exposes `activeCue`, `visibleCueBounds()`, `stageBox`,
@@ -108,10 +117,68 @@ the clock with the theme's scroll motion.
 Rust callers can use `Timeline::from_lyrics` and `Renderer::new_with_layout`
 for the same structured input and stage rendering.
 
+### CSS theme
+
+Set custom properties on the component or an ancestor. The view updates while
+playback is paused. The color properties accept CSS colors, including named
+colors and alpha, and require browser support for CSS relative colors.
+
+```css
+arpeggio-lyrics {
+  --arpeggio-active-color: white;
+  --arpeggio-inactive-color: rgb(255 255 255 / 0.25);
+  --arpeggio-background: #191b2b;
+  --arpeggio-target-scroll-pos-ratio: 0.37;
+  --arpeggio-line-scroll-duration: calc(150ms + 0.1s);
+}
+
+.light arpeggio-lyrics {
+  --arpeggio-active-color: #171717;
+  --arpeggio-inactive-color: #71717a;
+  --arpeggio-background: #fafafa;
+}
+```
+
+`--arpeggio-target-scroll-pos-ratio` sets `focus_position`. It ranges from 0 at
+the top to 1 at the bottom and defaults to 0.4. `--arpeggio-line-scroll-duration`
+sets the scroll duration. It accepts a non-negative CSS time in `ms` or `s`
+and defaults to 250ms. Use `0ms` for instant scrolling. For a duration that
+varies per line, use `calc(250ms + 30ms * distance)`. Arpeggio substitutes each
+line's absolute cue distance from the target line for `distance` before the
+browser evaluates the calculation. `scroll_duration_ms` in `view.theme`
+overrides the CSS duration, including a distance formula. In JSON, use
+`scroll_duration_per_line_ms` to add a fixed amount per cue of distance.
+The duration and background apply to the scroll layout. Use ordinary CSS on
+`arpeggio-lyrics` for sizing and borders.
+
+For each setting, the order of precedence is `view.theme`, valid CSS, then the
+built-in preset.
+
+#### Optional renderer settings
+
+| CSS property | JSON field | Effect |
+| --- | --- | --- |
+| `--arpeggio-disable-richsync` | `disable_richsync` | Set `true` to highlight whole lines in syllable-timed lyrics. |
+| `--arpeggio-hide-credits` | `hide_credits` | Set `false` to show supplied songwriter credits at the end of the scroll view. Set `true` to hide them. |
+| `--arpeggio-long-word-threshold` | `long_word_threshold_ms` | Add a glow to words held for at least this many milliseconds. |
+| `--arpeggio-long-word-wrap-threshold` | `long_word_wrap_threshold` | Sweep the glow through individual letters of held words longer than this many characters. Shorter held spans glow as a unit. Uses a 1500ms held-word threshold if none is supplied. |
+| `--arpeggio-line-synced-animation-delay` | `line_synced_animation_delay_ms` | Fade in the line highlight over this many milliseconds. Set `0` for an instant highlight. |
+| `--arpeggio-swipe-lead-ratio` | `swipe_lead_ratio` | Start the swipe this fraction of the word duration before its timestamp, bounded by the line start. |
+| `--arpeggio-swipe-duration-ratio` | `swipe_duration_ratio` | Run the swipe for this multiple of the timed span. Above `1` it can continue into the next word in the line. |
+| `--arpeggio-lyric-ending-threshold-s` | `lyric_ending_threshold_s` | Start scrolling toward the next cue this many seconds before the current lyric ends. The highlight follows the original timestamps. |
+| `--arpeggio-early-scroll-consider-s` | `early_scroll_consider_s` | On a scroll trigger, group cues this many seconds ahead. Grouped cues skip their own scroll and any new trigger can interrupt the current glide. |
+| `--arpeggio-passive-scroll-enabled` | `passive_scroll_enabled` | Set `true` to drift through untimed lyrics in the scroll view. Set `false` to hold them still. |
+| `--arpeggio-passive-scroll-seconds-per-line` | `passive_scroll_seconds_per_line` | Time to drift from one untimed line to the next. Setting it enables drifting unless explicitly disabled. The interval defaults to 3.5 seconds when enabled. |
+
+The optional controls preserve the original preset when omitted. CSS booleans
+use `true` or `false`. The thresholds, animation delay and ratios take unitless
+numbers in the units given above.
+
 ## Theme
 
 Pass a JSON file with `--theme theme.json`. Omitted fields use the built-in
-preset, shown below. Text size is in pixels at 1080p, line spacing is a
+preset, shown below. Use `#RRGGBB` or `#RRGGBBAA` for theme colors. For MP4 export,
+use an opaque background. Text size is in pixels at 1080p, line spacing is a
 multiplier, and focus position is a fraction of the viewport height. A zero
 scroll duration switches between cues instantly. Enhanced LRC syllables and
 single-word lines in regular LRC rise from their start time over their inferred

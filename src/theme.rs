@@ -51,6 +51,20 @@ pub struct Theme {
     pub focus_position: f32,
     /// Transition duration in milliseconds. Set to zero for instant scrolling.
     pub scroll_duration_ms: u32,
+    /// Extra milliseconds per cue of distance from the scroll target.
+    pub scroll_duration_per_line_ms: u32,
+    pub disable_richsync: bool,
+    /// Explicitly show or hide credits. Omission preserves the original view.
+    pub hide_credits: Option<bool>,
+    pub long_word_threshold_ms: Option<u32>,
+    pub long_word_wrap_threshold: Option<u32>,
+    pub line_synced_animation_delay_ms: Option<u32>,
+    pub swipe_lead_ratio: f64,
+    pub swipe_duration_ratio: f64,
+    pub lyric_ending_threshold_s: f64,
+    pub early_scroll_consider_s: f64,
+    pub passive_scroll_enabled: Option<bool>,
+    pub passive_scroll_seconds_per_line: Option<f64>,
     /// Lift in pixels at the default text size of 72. Scales with text size and viewport height.
     /// Set to zero to disable the lift.
     pub syllable_lift_px: f32,
@@ -71,9 +85,30 @@ impl Default for Theme {
             background: "#191815".into(),
             focus_position: 0.4,
             scroll_duration_ms: 250,
+            scroll_duration_per_line_ms: 0,
+            disable_richsync: false,
+            hide_credits: None,
+            long_word_threshold_ms: None,
+            long_word_wrap_threshold: None,
+            line_synced_animation_delay_ms: None,
+            swipe_lead_ratio: 0.0,
+            swipe_duration_ratio: 1.0,
+            lyric_ending_threshold_s: 0.0,
+            early_scroll_consider_s: 0.0,
+            passive_scroll_enabled: None,
+            passive_scroll_seconds_per_line: None,
             syllable_lift_px: 3.6,
             syllable_lift_duration_ms: 1000,
             syllable_lift_easing: Easing::default(),
         }
+    }
+}
+
+impl Theme {
+    /// The configured time spent per untimed line, in milliseconds.
+    pub fn passive_scroll_ms(&self) -> Option<f64> {
+        self.passive_scroll_enabled
+            .unwrap_or(self.passive_scroll_seconds_per_line.is_some())
+            .then(|| self.passive_scroll_seconds_per_line.unwrap_or(3.5) * 1_000.0)
     }
 }
