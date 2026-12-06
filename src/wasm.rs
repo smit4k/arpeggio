@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, ImageData};
 
-use crate::{Cue, Diagnostic, Layout, Lyric, Renderer, Theme, Timeline, Viewport};
+use crate::{Cue, Diagnostic, Layout, Lyric, LyricFormat, Renderer, Theme, Timeline, Viewport};
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -257,6 +257,18 @@ impl CanvasRenderer {
 /// Parses LRC without constructing a canvas renderer.
 #[wasm_bindgen(js_name = parseLrcJson)]
 pub fn parse_lrc_json(source: &str) -> Result<String, JsValue> {
+    serialize_lyrics(&Timeline::parse(source))
+}
+
+/// Parses the selected lyric format without constructing a canvas renderer.
+#[wasm_bindgen(js_name = parseLyricsJson)]
+pub fn parse_lyrics_json(source: &str, format: &str) -> Result<String, JsValue> {
+    let format = format.parse::<LyricFormat>().map_err(lyrics_error)?;
+    let timeline = Timeline::parse_with_format(source, format).map_err(lyrics_error)?;
+    serialize_lyrics(&timeline)
+}
+
+fn serialize_lyrics(timeline: &Timeline) -> Result<String, JsValue> {
     #[derive(Serialize)]
     struct Song<'a> {
         lyrics: LyricsInput,
@@ -266,7 +278,6 @@ pub fn parse_lrc_json(source: &str) -> Result<String, JsValue> {
         #[serde(skip_serializing_if = "Option::is_none")]
         songwriters: Option<&'a str>,
     }
-    let timeline = Timeline::parse(source);
     let lyrics = if timeline.is_unsynced() {
         LyricsInput::Untimed(
             timeline
@@ -283,7 +294,7 @@ pub fn parse_lrc_json(source: &str) -> Result<String, JsValue> {
                 lyrics.push(Lyric {
                     text: String::new(),
                     start_ms: cue.time_ms,
-                    end_ms: None,
+                    end_ms: timeline.end_ms(index),
                     syllables: Vec::new(),
                 });
             }
@@ -291,7 +302,7 @@ pub fn parse_lrc_json(source: &str) -> Result<String, JsValue> {
                 lyrics.push(Lyric {
                     text: text.clone(),
                     start_ms: cue.time_ms,
-                    end_ms: None,
+                    end_ms: timeline.end_ms(index),
                     syllables: timeline.syllables(index, line).to_vec(),
                 });
             }

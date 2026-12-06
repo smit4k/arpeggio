@@ -17,6 +17,12 @@ export async function parseLrc(text) {
   return JSON.parse(wasm.parseLrcJson(text));
 }
 
+/** Parse UTF-8 lyrics in the specified lrc, ttml, srt, or qrc format. */
+export async function parseLyrics(text, format) {
+  const wasm = await loadWasm();
+  return JSON.parse(wasm.parseLyricsJson(text, format));
+}
+
 const mediaEvents = [
   "emptied", "loadedmetadata", "loadeddata", "durationchange", "play", "playing",
   "pause", "waiting", "canplay", "seeking", "seeked", "ended", "ratechange",

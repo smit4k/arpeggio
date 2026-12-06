@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub(crate) const LYRIC_TAIL_MS: i64 = 2_000;
-const MAX_EXACT_MS: i64 = (1 << 53) - 1;
+pub(crate) const MAX_EXACT_MS: i64 = (1 << 53) - 1;
 
 /// One event. All its lines come into focus together. Empty events clear the highlight.
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -14,7 +14,7 @@ pub struct Cue {
     pub lines: Vec<String>,
 }
 
-/// The start of a timed span in a lyric line from an inline LRC tag.
+/// The start of a timed span in a lyric line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Syllable {
@@ -288,12 +288,16 @@ impl Timeline {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// The standalone video's length, including two seconds after the last timestamp.
+    /// The standalone video's length. Without an explicit end, add two seconds after the last timestamp.
     pub fn silent_duration(&self) -> Option<Duration> {
         if self.unsynced {
             return None;
         }
-        let last_cue = self.cues.last()?.time_ms;
+        let last = self.cues.len().checked_sub(1)?;
+        if let Some(end) = self.end_ms(last) {
+            return Some(Duration::from_millis(end.max(0) as u64));
+        }
+        let last_cue = self.cues[last].time_ms;
         let last_time = self
             .syllables
             .iter()
@@ -301,6 +305,7 @@ impl Timeline {
                 spans
                     .last()
                     .map(|span| self.cues[cue].time_ms + span.offset_ms)
+                    .filter(|&time| self.end_ms(cue).is_none_or(|end| time < end))
             })
             .fold(last_cue, i64::max);
         let end_ms = (last_time + LYRIC_TAIL_MS).max(0) as u64;

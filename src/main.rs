@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use arpeggio::{Renderer, Theme, Timeline, Viewport};
+use arpeggio::{LyricFormat, Renderer, Theme, Timeline, Viewport};
 use clap::{Parser, Subcommand};
 use serde::Deserialize;
 
@@ -18,7 +18,7 @@ const VIEWPORT: Viewport = Viewport {
 const FPS: u64 = 60;
 
 #[derive(Parser)]
-#[command(version, about = "Render timed LRC lyrics to video")]
+#[command(version, about = "Render lyrics to video")]
 struct Cli {
     #[command(subcommand)]
     command: Action,
@@ -28,9 +28,12 @@ struct Cli {
 enum Action {
     /// Export a 1080p60 H.264 MP4.
     Render {
-        lrc: PathBuf,
+        lyrics: PathBuf,
         #[arg(short, long)]
         output: PathBuf,
+        /// Override the lyric format (lrc, ttml, srt, or qrc).
+        #[arg(long)]
+        format: Option<LyricFormat>,
         /// Include this audio track and use its duration.
         #[arg(long)]
         audio: Option<PathBuf>,
@@ -45,20 +48,36 @@ enum Action {
 
 fn main() -> Result<()> {
     let Action::Render {
-        lrc,
+        lyrics,
         output,
+        format,
         audio,
         theme,
         font,
     } = Cli::parse().command;
-    let source = fs::read_to_string(&lrc).with_context(|| format!("reading {}", lrc.display()))?;
-    let timeline = Timeline::parse(&source);
+    let format = format.unwrap_or_else(|| {
+        lyrics
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .and_then(|extension| extension.parse().ok())
+            .unwrap_or(LyricFormat::Lrc)
+    });
+    let source = fs::read_to_string(&lyrics).with_context(|| {
+        let read_as = if format == LyricFormat::Qrc {
+            " as UTF-8 QRC plaintext or decrypted XML"
+        } else {
+            ""
+        };
+        format!("reading {}{read_as}", lyrics.display())
+    })?;
+    let timeline = Timeline::parse_with_format(&source, format)
+        .with_context(|| format!("parsing {}", lyrics.display()))?;
     for warning in &timeline.diagnostics {
-        eprintln!("{}:{}: {}", lrc.display(), warning.line, warning.message);
+        eprintln!("{}:{}: {}", lyrics.display(), warning.line, warning.message);
     }
     ensure!(
         !timeline.cues().is_empty(),
-        "LRC has no usable lyrics or timestamps"
+        "{format} has no usable lyrics or timestamps"
     );
     let theme = match theme {
         Some(path) => {
@@ -89,7 +108,7 @@ fn main() -> Result<()> {
     } else {
         let duration = timeline
             .silent_duration()
-            .context("LRC has no usable timestamps")?;
+            .context("lyrics have no usable timestamps")?;
         if credits {
             duration.max(Duration::from_millis(
                 (timeline.credits_time_ms() + 2_000).max(0) as u64,
@@ -100,7 +119,7 @@ fn main() -> Result<()> {
     };
     ensure!(
         !duration.is_zero(),
-        "LRC ends before a silent video can start"
+        "lyrics end before a silent video can start"
     );
     export(renderer, &timeline, duration, audio.as_deref(), &output)
 }

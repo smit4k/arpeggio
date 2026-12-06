@@ -1,24 +1,28 @@
 # Arpeggio
 
-Arpeggio renders lyrics from UTF-8 LRC or plain text to 1080p60 H.264 MP4. Install
-Rust and FFmpeg with the `libx264` encoder. Audio export also needs `ffprobe`.
+Arpeggio renders UTF-8 LRC, plain text, TTML, SRT, and QRC lyrics to 1080p60
+H.264 MP4. Install Rust and FFmpeg with the `libx264` encoder. Audio export also
+needs `ffprobe`.
 
 ```sh
 cargo install --path .
 arpeggio render fixtures/chorus.lrc -o chorus.mp4
 arpeggio render fixtures/chorus-syllables.lrc -o syllables.mp4
+arpeggio render fixtures/chorus.ttml -o ttml.mp4
 arpeggio render song.lrc --audio song.flac -o lyrics.mp4
 ```
 
-A silent export ends two seconds after the last timestamp, rounded up to a 60 fps
-frame boundary. With audio, the first audio track determines the duration and
-is encoded as AAC. Video duration follows the 60 fps frame grid. Arpeggio reports
-malformed lines with their source line numbers and protects existing output files.
+The CLI picks the format from the file extension and defaults to LRC. Use
+`--format lrc|ttml|srt|qrc` to override it. A silent export ends at the final
+cue's explicit end, or two seconds after the last lyric timestamp if no end
+is supplied. Video duration rounds up to a 60 fps frame boundary. With audio,
+the first audio track determines the duration and is encoded as AAC. Arpeggio
+reports malformed lines with source line numbers and protects existing output files.
 
-LRC title and artist tags are written to the MP4 metadata. A positive
-`[offset:...]` brings cues forward by that many milliseconds. Lyrics at the
-same time are highlighted together. A timestamp with no text clears the
-highlight unless there are also lyrics at that time.
+Title and artist tags from LRC and QRC, and the TTML title, are written to the
+MP4 metadata. A positive `[offset:...]` brings cues forward by that many
+milliseconds. Lyrics at the same time are highlighted together. A timestamp
+with no text clears the highlight unless there are also lyrics at that time.
 An `[au:...]` tag supplies songwriter credits. To render those credits, set
 `hide_credits` to `false` in the theme. For untimed lyrics, the silent export
 lasts two seconds by default or one configured interval per line with passive
@@ -27,6 +31,22 @@ scrolling enabled.
 Lyrics are left-aligned. Enhanced LRC uses inline timestamps such as
 `[00:01.40]<00:01.40>Fol<00:01.56>low`. The line comes into focus at its
 bracketed timestamp, and each syllable lights up at its inline timestamp.
+
+- **TTML** supports media-time paragraphs and timed spans, parallel containers,
+  `begin`, `end`, and `dur`, and Apple Music and AMLL main-vocal lyrics. Supported
+  times include clock timestamps and offsets in hours, minutes, seconds, or
+  milliseconds. Frame and tick timing, sequential containers, subtitle styling,
+  and Apple Music translations, romanizations, background vocals, and ruby
+  annotations are outside this subset.
+- **SRT** supports multiline captions with explicit start and end times. Common
+  formatting tags are removed from the displayed text.
+- **QRC** accepts plaintext or decrypted QQ Music XML. A zero line duration
+  uses the inferred end. Warnings for wrapped lyrics point to the `LyricContent`
+  attribute in the source file.
+
+Imported rows with the same start share the earliest explicit end in the group.
+The next cue takes focus at its start. Arpeggio reports overlaps that shorten
+an explicit cue. Word sweeps use the next word start or the cue end.
 
 ## WASM binding
 
@@ -58,18 +78,20 @@ update. Reuse the renderer across frames and call `free()` when replacing it.
 ## Browser component
 
 Serve `arpeggio-lyrics.js` and the generated `pkg/` directory together. Importing
-the module registers `<arpeggio-lyrics>` and exports `ArpeggioLyricsElement` and
-the asynchronous `parseLrc(text)` helper.
+the module registers `<arpeggio-lyrics>` and exports `ArpeggioLyricsElement`,
+`parseLrc(text)`, and `parseLyrics(text, format)`. Both parse helpers are async.
+Pass `lrc`, `ttml`, `srt`, or `qrc` as the format. The result includes the lyrics,
+song metadata, and source diagnostics.
 
 ```html
 <audio id="song" src="song.mp3" controls></audio>
 <arpeggio-lyrics id="lyrics" source="#song" style="height: 20rem"></arpeggio-lyrics>
 <script type="module">
-  import { parseLrc } from "./arpeggio-lyrics.js";
+  import { parseLyrics } from "./arpeggio-lyrics.js";
 
   const view = document.getElementById("lyrics");
-  const response = await fetch("./song.lrc");
-  const song = await parseLrc(await response.text());
+  const response = await fetch("./song.ttml");
+  const song = await parseLyrics(await response.text(), "ttml");
   view.lyrics = song.lyrics;
   view.songwriters = song.songwriters;
 </script>
@@ -114,8 +136,9 @@ the clock with the theme's scroll motion.
   `arpeggio:error` reports `{ phase, error }` in a microtask. All four events
   bubble across shadow roots. `status` is `idle`, `rendering`, or `error`.
 
-Rust callers can use `Timeline::from_lyrics` and `Renderer::new_with_layout`
-for the same structured input and stage rendering.
+Rust callers can use `Timeline::parse_with_format` with `LyricFormat` to import
+text, or `Timeline::from_lyrics` for structured input. Use
+`Renderer::new_with_layout` for stage rendering.
 
 ### CSS theme
 

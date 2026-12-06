@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+  <head><metadata><ttm:title>After the Signal</ttm:title></metadata></head>
+  <body begin="1s" end="6s">
+    <div begin="500ms" end="3s">
+      <p begin="250ms" dur="1.25s"><span begin="0ms">Écho</span> <span begin="500ms">世界</span><br/>Second line</p>
+      <p begin="1.75s">Last line</p>
+      <p begin="2f">Skip this paragraph</p>
+    </div>
+  </body>
+</tt>

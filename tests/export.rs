@@ -76,3 +76,22 @@ fn exports_the_fixture_with_and_without_a_soundtrack() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires FFmpeg with libx264 and FFprobe"]
+fn silent_srt_export_stops_at_the_final_caption_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let movie = dir.path().join("captions.mp4");
+    output(
+        Command::new(env!("CARGO_BIN_EXE_arpeggio"))
+            .args(["render", "fixtures/chorus.srt", "-o"])
+            .arg(&movie),
+    );
+    let probe: Value = serde_json::from_slice(&output(
+        Command::new("ffprobe")
+            .args(["-v", "error", "-show_format", "-of", "json"])
+            .arg(&movie),
+    ))
+    .unwrap();
+    assert_eq!(probe["format"]["duration"], "0.600000");
+}
