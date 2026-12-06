@@ -77,7 +77,7 @@ update. Reuse the renderer across frames and call `free()` when replacing it.
 
 ## Browser component
 
-Serve `arpeggio-lyrics.js` and the generated `pkg/` directory together. Importing
+Serve `arpeggio-lyrics.js`, `dom-lyrics.js`, and the generated `pkg/` directory together. Importing
 the module registers `<arpeggio-lyrics>` and exports `ArpeggioLyricsElement`,
 `parseLrc(text)`, and `parseLyrics(text, format)`. Both parse helpers are async.
 Pass `lrc`, `ttml`, `srt`, or `qrc` as the format. The result includes the lyrics,
@@ -118,7 +118,7 @@ supplies both clock values.
 
 Use `layout="stage"` for an overlay. Set the video's wrapper to `position: relative`
 and the lyrics element to `position: absolute; inset: 0`. Stage shows the active
-cue on a transparent canvas. A cue ends at the next cue or its explicit `endMs`,
+cue on a transparent overlay. A cue ends at the next cue or its explicit `endMs`,
 whichever comes first. A final stage cue without an explicit end clears two seconds
 after its last lyric timestamp. In the default `scroll` layout, visible cues follow
 the clock with the theme's scroll motion.
@@ -139,6 +139,55 @@ the clock with the theme's scroll motion.
 Rust callers can use `Timeline::parse_with_format` with `LyricFormat` to import
 text, or `Timeline::from_lyrics` for structured input. Use
 `Renderer::new_with_layout` for stage rendering.
+
+### DOM backend preview
+
+Set `backend="dom"` or `view.backend = "dom"` to render browser text. The default
+backend is `canvas`. Both backends accept the same lyrics, clocks, layouts, events,
+and renderer geometry API. The DOM view measures its own line wraps and mounts
+only cues near the viewport. It jumps to seek destinations and scrolls between
+cues during playback. Reduced motion makes cue changes immediate, steps through
+untimed lines when passive scrolling is enabled, and disables syllable lift.
+Held-word glow applies to whole text runs. Distance-based scroll duration uses
+the distance to the target cue.
+
+The DOM backend supports CSS and browser fonts, including supplied font files
+and the bundled Inter font. In addition to the [CSS theme](#css-theme), it exposes
+`--arpeggio-font-family`, `--arpeggio-font-size`, `--arpeggio-font-weight`,
+`--arpeggio-line-spacing`, `--arpeggio-cue-gap`, and
+`--arpeggio-highlight-color`. The last property sets the ink used for timed
+syllables. The shadow parts are `viewport`, `track`, `cue`, `active-cue`,
+`line`, and `syllable`.
+
+```css
+arpeggio-lyrics[backend="dom"] {
+  --arpeggio-font-family: Georgia, serif;
+  --arpeggio-line-spacing: 1.35;
+  --arpeggio-cue-gap: 0.4em;
+  --arpeggio-highlight-color: gold;
+}
+```
+
+For custom web views, initialize WASM and construct
+`new PlaybackTimeline(lyricsJson, layout, themeJson, songwriters)`.
+`timelineJson()` returns the normalized cues, including their complete Unicode
+text runs and timing. `stateAt(timeMs)` returns the active cue index, scroll
+position, next update time, current cue index, and highlight, lift, and glow
+progress for each active run in line order. The active and current cue indices
+use `-1` for no cue. The active index can identify the optional credits cue.
+The next update is `Infinity` when the view can stay still indefinitely.
+Call `free()` when you replace the timeline.
+
+### DOM comparison benchmark
+
+From the repository root, build the current web assets and run
+`node scripts/benchmark-dom.mjs --harness ../lyrics-benchmark/bench` with the
+built original benchmark harness available. The runner uses its pinned
+Chromium and shared 48- and 384-line fixtures. It serves the canvas baseline at
+`34746f38240a` and the opt-in DOM backend over loopback HTTP. The implementation
+started from `07658d9038ff`. Six rotated trials per backend, fixture, and DPR
+write raw measurements to `target/dom-benchmark.json`. Add `--check` for browser
+assertions and screenshots at rest, during a cue transition, and at 135% zoom.
 
 ### CSS theme
 

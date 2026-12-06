@@ -7,9 +7,11 @@ use cosmic_text::{
 };
 use thiserror::Error;
 
-use crate::{Easing, Theme, Timeline, lrc::LYRIC_TAIL_MS};
-
-const DEFAULT_HIGHLIGHT_MS: i64 = 330;
+use crate::{
+    Easing, Theme, Timeline,
+    playback::{Playback, progress},
+    theme::rgba,
+};
 
 /// The scrolling lyric view or a transparent overlay containing only the active cue.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -69,9 +71,7 @@ pub struct Renderer {
     scrolls: Vec<ScrollMotion>,
     scroll_durations: Vec<f64>,
     max_scroll_ms: f64,
-    passive_scroll_ms: Option<f64>,
-    unsynced: bool,
-    credits: Option<usize>,
+    playback: Playback,
     motion_windows: Vec<(i64, i64)>,
     colors: [Color; 3],
     focus: f32,
@@ -97,18 +97,6 @@ struct Glyph {
     letter_glow: bool,
 }
 
-#[derive(Clone, Copy, Default)]
-struct SpanMotion {
-    lift_ms: i64,
-    highlight_ms: i64,
-    lead_ms: i64,
-    whole_span: bool,
-    glow_ms: i64,
-    letter_glow: bool,
-    first_char: usize,
-    last_char: usize,
-}
-
 struct GlyphSweep {
     duration_ms: i64,
     lead_ms: i64,
@@ -121,13 +109,9 @@ struct GlyphSweep {
 }
 
 struct Keyframe {
-    time_ms: i64,
-    end_ms: Option<i64>,
-    active: bool,
     top: f32,
     bottom: f32,
     width: f32,
-    syllable_offsets: Vec<i64>,
     target: f64,
 }
 
@@ -138,17 +122,6 @@ struct ScrollMotion {
     target: f64,
     target_cue: usize,
     slope: f64,
-}
-
-impl Keyframe {
-    fn active_at(&self, time_ms: f64) -> bool {
-        self.active && self.end_ms.is_none_or(|end| time_ms < end as f64)
-    }
-
-    fn next_syllable(&self, elapsed: f64) -> usize {
-        self.syllable_offsets
-            .partition_point(|&offset| offset as f64 <= elapsed)
-    }
 }
 
 impl ScrollMotion {
@@ -243,56 +216,16 @@ impl Renderer {
         if !(1..=8192).contains(&viewport.width) || !(1..=8192).contains(&viewport.height) {
             return Err(RenderError::Viewport);
         }
-        for (name, value, range) in [
-            ("text_size", theme.text_size, 1.0..=256.0),
-            ("line_spacing", theme.line_spacing, 1.0..=4.0),
-            ("focus_position", theme.focus_position, 0.0..=1.0),
-            ("syllable_lift_px", theme.syllable_lift_px, 0.0..=f32::MAX),
-        ] {
-            if !range.contains(&value) {
-                return Err(RenderError::Theme(name));
-            }
-        }
-        for (field, value, min, max) in [
-            ("swipe_lead_ratio", theme.swipe_lead_ratio, 0.0, 1.0),
-            (
-                "swipe_duration_ratio",
-                theme.swipe_duration_ratio,
-                0.0,
-                f64::MAX,
-            ),
-            (
-                "lyric_ending_threshold_s",
-                theme.lyric_ending_threshold_s,
-                0.0,
-                f64::MAX,
-            ),
-            (
-                "early_scroll_consider_s",
-                theme.early_scroll_consider_s,
-                0.0,
-                f64::MAX,
-            ),
-            (
-                "passive_scroll_seconds_per_line",
-                theme.passive_scroll_seconds_per_line.unwrap_or(3.5),
-                0.001,
-                f64::from(u32::MAX),
-            ),
-        ] {
-            if !(min..=max).contains(&value) {
-                return Err(RenderError::Theme(field));
-            }
-        }
+        theme.validate()?;
         let colors = [
-            color(&theme.background).ok_or(RenderError::Theme("background"))?,
-            color(&theme.inactive_color).ok_or(RenderError::Theme("inactive_color"))?,
-            color(&theme.active_color).ok_or(RenderError::Theme("active_color"))?,
-        ];
-        let held_threshold = theme
-            .long_word_threshold_ms
-            .or(theme.long_word_wrap_threshold.map(|_| 1_500));
-        let highlight_enabled = colors[1] != colors[2] || held_threshold.is_some();
+            &theme.background,
+            &theme.inactive_color,
+            &theme.active_color,
+        ]
+        .map(|hex| {
+            let [r, g, b, a] = rgba(hex).expect("validated theme color");
+            Color::rgba(r, g, b, a)
+        });
 
         let mut db = fontdb::Database::new();
         db.load_font_data(include_bytes!("../fonts/InterVariable.ttf").to_vec());
@@ -332,158 +265,50 @@ impl Renderer {
         let timed_attrs = attrs.clone().font_features(features);
 
         let mut rows = Vec::new();
-        let unsynced = timeline.is_unsynced();
-        let lyrics_count = timeline.cues().len();
-        let credits = (layout == Layout::Scroll && theme.hide_credits == Some(false))
-            .then(|| timeline.credits_label())
-            .flatten()
-            .map(|label| crate::Cue {
-                time_ms: timeline.credits_time_ms(),
-                lines: vec![label],
-            });
-        let mut cues: Vec<Keyframe> =
-            Vec::with_capacity(lyrics_count + usize::from(credits.is_some()));
-        let min_lift_ms = if theme.syllable_lift_px > 0.0 {
-            i64::from(theme.syllable_lift_duration_ms)
-        } else {
-            0
-        };
+        let credits = Playback::credits_cue(timeline, layout, theme);
+        let playback = Playback::new(timeline, layout, theme, credits.as_ref());
+        let mut cues = Vec::with_capacity(playback.cues.len());
         let mut motion_windows = Vec::new();
         let mut top = 0.0;
         for (index, cue) in timeline.cues().iter().chain(credits.as_ref()).enumerate() {
-            let explicit_end_ms = timeline.end_ms(index);
-            let lyric_end_ms = explicit_end_ms
-                .into_iter()
-                .chain(
-                    timeline
-                        .cues()
-                        .get(index + 1)
-                        .or(credits.as_ref().filter(|_| index + 1 == lyrics_count))
-                        .map(|next| next.time_ms),
-                )
-                .min();
-            let end_ms = lyric_end_ms.or_else(|| {
-                (layout == Layout::Stage)
-                    .then(|| timeline.last_lyric_timestamp(index) + LYRIC_TAIL_MS)
-            });
+            let timing = &playback.cues[index];
+            let end_ms = timing.end_ms;
             let group_top = top;
             let mut group_width = 0.0_f32;
-            let mut syllable_offsets = Vec::new();
             let mut has_lift = false;
             for (line_index, text) in cue.lines.iter().enumerate() {
-                let timed_spans = timeline.syllables(index, line_index);
-                let force_line = theme.disable_richsync && !timed_spans.is_empty();
-                let spans = if force_line { &[] } else { timed_spans };
-                let line_attrs = if spans.is_empty() {
-                    &attrs
+                let runs = &timing.lines[line_index];
+                let timed = runs.len() > 1;
+                let line_attrs = if timed { &timed_attrs } else { &attrs };
+                let char_bytes: Vec<_> = if runs.iter().any(|run| run.highlight_ms > 0) {
+                    text.char_indices().map(|(byte, _)| byte).collect()
                 } else {
-                    &timed_attrs
+                    Vec::new()
                 };
-                syllable_offsets.extend(
-                    spans
-                        .iter()
-                        .filter(|span| span.byte_start < text.len())
-                        .map(|span| span.offset_ms),
-                );
-                let mut motions = Vec::new();
-                let mut char_bytes = Vec::new();
-                let naturally_animated = !unsynced
-                    && index < lyrics_count
-                    && !force_line
-                    && (!spans.is_empty() || text.split_whitespace().take(2).count() == 1);
-                let line_fade = (spans.is_empty() && !unsynced && index < lyrics_count)
-                    .then_some(theme.line_synced_animation_delay_ms)
-                    .flatten();
-                if naturally_animated || line_fade.is_some() {
-                    if highlight_enabled {
-                        char_bytes.extend(text.char_indices().map(|(byte, _)| byte));
-                    }
-                    for next in 0..=spans.len() {
-                        let start = spans[..next].last();
-                        let following = spans.get(next);
-                        let bytes = start.map_or(0, |span| span.byte_start)
-                            ..following.map_or(text.len(), |span| span.byte_start);
-                        let start_ms = cue.time_ms + start.map_or(0, |span| span.offset_ms);
-                        let span_text = &text[bytes.clone()];
+                let trimmed_chars: Vec<_> = runs
+                    .iter()
+                    .map(|run| {
+                        let span_text = &text[run.bytes.clone()];
                         let trimmed_start = span_text.trim_start();
-                        let visible = trimmed_start.trim_end();
-                        if visible.is_empty() || end_ms.is_some_and(|end| start_ms >= end) {
-                            motions.push(SpanMotion::default());
-                            continue;
-                        }
-                        let span_end = following
-                            .map(|span| cue.time_ms + span.offset_ms)
-                            .into_iter()
-                            .chain(lyric_end_ms)
-                            .min();
-                        let span_ms = span_end.map(|end| end - start_ms);
-                        let lift_ms = if naturally_animated && min_lift_ms > 0 {
-                            span_ms.unwrap_or(0).max(min_lift_ms)
-                        } else {
-                            0
-                        };
-                        let mut lead_ms = 0;
-                        let highlight_ms = if !highlight_enabled {
-                            0
-                        } else if let Some(delay) = line_fade {
-                            i64::from(delay)
-                        } else {
-                            let duration = span_ms.unwrap_or(DEFAULT_HIGHLIGHT_MS);
-                            if spans.is_empty() && explicit_end_ms.is_none() {
-                                // A gap after a line-only cue can include silence after the word.
-                                duration.min(DEFAULT_HIGHLIGHT_MS)
-                            } else if spans.is_empty() {
-                                duration
-                            } else {
-                                lead_ms = ((duration as f64 * theme.swipe_lead_ratio).round()
-                                    as i64)
-                                    .min(start_ms - cue.time_ms);
-                                if theme.swipe_duration_ratio == 1.0 {
-                                    duration
-                                } else {
-                                    (duration as f64 * theme.swipe_duration_ratio).round() as i64
-                                }
-                            }
-                        };
-                        let glow_ms = span_ms
-                            .filter(|&ms| {
-                                held_threshold.is_some_and(|threshold| ms >= i64::from(threshold))
-                            })
-                            .unwrap_or(0);
-                        let highlight_start = start_ms - lead_ms;
-                        let finish = start_ms
-                            .saturating_add(lift_ms.max(glow_ms))
-                            .max(highlight_start.saturating_add(highlight_ms));
-                        if finish > highlight_start {
-                            motion_windows.push((
-                                highlight_start,
-                                end_ms.map_or(finish, |end| end.min(finish)),
-                            ));
-                        }
-                        has_lift |= lift_ms > 0;
-                        let first_byte = bytes.start + span_text.len() - trimmed_start.len();
-                        motions.push(SpanMotion {
-                            lift_ms,
-                            highlight_ms,
-                            lead_ms,
-                            whole_span: line_fade.is_some(),
-                            glow_ms,
-                            letter_glow: glow_ms > 0
-                                && theme
-                                    .long_word_wrap_threshold
-                                    .is_some_and(|max| visible.chars().count() > max as usize),
-                            first_char: char_bytes.partition_point(|&byte| byte < first_byte),
-                            last_char: char_bytes
-                                .partition_point(|&byte| byte < first_byte + visible.len()),
-                        });
-                    }
+                        let first_byte = run.bytes.start + span_text.len() - trimmed_start.len();
+                        (
+                            char_bytes.partition_point(|&byte| byte < first_byte),
+                            char_bytes.partition_point(|&byte| {
+                                byte < first_byte + trimmed_start.trim_end().len()
+                            }),
+                        )
+                    })
+                    .collect();
+                for run in runs {
+                    motion_windows.extend(run.motion_window(cue.time_ms, end_ms));
+                    has_lift |= run.lift_ms > 0;
                 }
                 buffer.set_text(text, line_attrs, Shaping::Advanced, Some(Align::Left));
                 buffer.shape_until_scroll(&mut fonts, false);
-                let line_starts: Vec<_> = if spans.is_empty() {
-                    Vec::new()
-                } else {
+                let line_starts: Vec<_> = if timed {
                     LineIter::new(text).map(|(bytes, _)| bytes.start).collect()
+                } else {
+                    Vec::new()
                 };
                 let mut bottom: f32 = 0.0;
                 for line in buffer.layout_runs() {
@@ -493,18 +318,16 @@ impl Renderer {
                         .glyphs
                         .iter()
                         .map(|glyph| {
-                            let next = spans.partition_point(|span| {
-                                span.byte_start <= line_start + glyph.start
-                            });
-                            let offset_ms =
-                                spans[..next].last().map_or(i64::MIN, |span| span.offset_ms);
-                            let motion = motions.get(next).copied().unwrap_or_default();
+                            let next = runs[1..]
+                                .partition_point(|run| run.bytes.start <= line_start + glyph.start);
+                            let motion = &runs[next];
+                            let (first_char, last_char) = trimmed_chars[next];
                             let sweep = (motion.highlight_ms > 0).then(|| {
                                 let first = char_bytes
                                     .partition_point(|&byte| byte < line_start + glyph.start);
                                 let last = char_bytes
                                     .partition_point(|&byte| byte < line_start + glyph.end)
-                                    .min(motion.last_char);
+                                    .min(last_char);
                                 let x = glyph.x + width * 0.1;
                                 let (x, advance) = if glyph.level.is_rtl() {
                                     (x + glyph.w, -glyph.w)
@@ -515,8 +338,8 @@ impl Renderer {
                                     duration_ms: motion.highlight_ms,
                                     lead_ms: motion.lead_ms,
                                     whole_span: motion.whole_span,
-                                    span_chars: (motion.last_char - motion.first_char) as f32,
-                                    first_char: first.saturating_sub(motion.first_char) as f32,
+                                    span_chars: (last_char - first_char) as f32,
+                                    first_char: first.saturating_sub(first_char) as f32,
                                     cluster_chars: last.saturating_sub(first).max(1) as f32,
                                     x,
                                     advance,
@@ -525,7 +348,7 @@ impl Renderer {
                             Glyph {
                                 physical: glyph
                                     .physical((width * 0.1, line.line_y - line.line_top), 1.0),
-                                offset_ms,
+                                offset_ms: motion.offset_ms,
                                 lift_duration_ms: motion.lift_ms,
                                 sweep,
                                 glow_ms: motion.glow_ms,
@@ -544,9 +367,6 @@ impl Renderer {
             }
             top = top.max(group_top + line_height);
             let target = f64::from((group_top + top) * 0.5);
-            syllable_offsets.sort_unstable();
-            syllable_offsets.dedup();
-            syllable_offsets.retain(|offset| end_ms.is_none_or(|end| cue.time_ms + offset < end));
             if has_lift
                 && layout == Layout::Scroll
                 && let Some(end) = end_ms
@@ -554,13 +374,9 @@ impl Renderer {
                 motion_windows.push((end, end + i64::from(theme.scroll_duration_ms)));
             }
             cues.push(Keyframe {
-                time_ms: cue.time_ms,
-                end_ms,
-                active: !cue.lines.is_empty(),
                 top: group_top,
                 bottom: top,
                 width: group_width.min(width * 0.8),
-                syllable_offsets,
                 target,
             });
             top += size * 0.24;
@@ -572,8 +388,8 @@ impl Renderer {
             latest_end = latest_end.max(*end);
             *end = latest_end;
         }
-        let scrolls = if layout == Layout::Scroll && !unsynced {
-            scroll_motions(&cues, theme, credits.is_some())
+        let scrolls = if layout == Layout::Scroll && !playback.unsynced {
+            scroll_motions(&cues, theme, &playback)
         } else {
             Vec::new()
         };
@@ -609,11 +425,7 @@ impl Renderer {
             scrolls,
             scroll_durations,
             max_scroll_ms,
-            passive_scroll_ms: (layout == Layout::Scroll && unsynced)
-                .then(|| theme.passive_scroll_ms())
-                .flatten(),
-            unsynced,
-            credits: credits.map(|_| lyrics_count),
+            playback,
             motion_windows,
             colors,
             focus: height * theme.focus_position,
@@ -636,7 +448,9 @@ impl Renderer {
         Frame {
             viewport: self.viewport,
             rgba: self.pixels.as_flattened(),
-            active_cue: scene.active_cue.filter(|cue| Some(*cue) != self.credits),
+            active_cue: scene
+                .active_cue
+                .filter(|cue| Some(*cue) != self.playback.credits),
             redrawn,
         }
     }
@@ -685,15 +499,16 @@ impl Renderer {
 
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn has_credits(&self) -> bool {
-        self.credits.is_some()
+        self.playback.credits.is_some()
     }
 
     /// Returns the current time during animation, or the next timestamp that changes the scene.
     /// Returns `None` when the frame will stay static for the rest of playback.
     pub fn next_update(&self, time: Duration) -> Option<Duration> {
         let time_ms = time.as_nanos() as f64 / 1_000_000.0;
-        if self.unsynced {
+        if self.playback.unsynced {
             return self
+                .playback
                 .passive_scroll_ms
                 .filter(|ms| time_ms < *ms * self.cues.len().saturating_sub(1) as f64)
                 .map(|_| time);
@@ -704,8 +519,9 @@ impl Renderer {
         {
             return Some(time);
         }
-        let next = self.next_cue(time_ms);
-        let mut update_ms = self.cues.get(next).map(|cue| cue.time_ms);
+        let current = self.playback.current(time_ms);
+        let next = current.map_or(0, |index| index + 1);
+        let mut update_ms = self.playback.cues.get(next).map(|cue| cue.time_ms);
         let scroll = self
             .scrolls
             .partition_point(|scroll| scroll.time_ms as f64 <= time_ms);
@@ -723,27 +539,18 @@ impl Renderer {
         if let Some(motion) = self.scrolls.get(scroll) {
             update_ms = Some(update_ms.map_or(motion.time_ms, |next| next.min(motion.time_ms)));
         }
-        if let Some(current) = next.checked_sub(1) {
-            let cue = &self.cues[current];
-            let elapsed = time_ms - cue.time_ms as f64;
-            let next_syllable = cue.next_syllable(elapsed);
-            if cue.active_at(time_ms) {
-                let syllable = cue
-                    .syllable_offsets
-                    .get(next_syllable)
-                    .map(|offset| cue.time_ms + offset);
-                update_ms = [update_ms, cue.end_ms, syllable]
-                    .into_iter()
-                    .flatten()
-                    .min();
-            }
+        if let Some(index) = self.playback.active(current, time_ms) {
+            let cue = &self.playback.cues[index];
+            update_ms = [
+                update_ms,
+                cue.end_ms,
+                cue.next_syllable(time_ms - cue.time_ms as f64),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
         }
         update_ms.map(|ms| Duration::from_millis(ms as u64))
-    }
-
-    fn next_cue(&self, time_ms: f64) -> usize {
-        self.cues
-            .partition_point(|cue| cue.time_ms as f64 <= time_ms)
     }
 
     fn motion_window_end(&self, time_ms: f64) -> Option<f64> {
@@ -824,7 +631,7 @@ impl Renderer {
 
     fn scene_at(&self, time: Duration) -> Scene {
         let time_ms = time.as_nanos() as f64 / 1_000_000.0;
-        let next = self.next_cue(time_ms);
+        let current = self.playback.current(time_ms);
         let blank = |scroll, motion_time_ms, glide| Scene {
             active_cue: None,
             scroll,
@@ -832,11 +639,8 @@ impl Renderer {
             motion_time_ms,
             glide,
         };
-        if self.unsynced {
-            let last = self.cues.len().saturating_sub(1);
-            let position = self
-                .passive_scroll_ms
-                .map_or(0.0, |ms| (time_ms / ms).min(last as f64));
+        if self.playback.unsynced {
+            let position = self.playback.passive_position(time_ms);
             let index = position as usize;
             let scroll = self.cues.get(index).map_or(0.0, |cue| {
                 let next = self
@@ -871,27 +675,22 @@ impl Renderer {
                 }
             },
         ) as f32;
-        if next == 0 {
+        if current.is_none() {
             return blank(scroll, None, glide);
         }
-        let cue = &self.cues[next - 1];
-        let elapsed = time_ms - cue.time_ms as f64;
-        let next_syllable = cue.next_syllable(elapsed);
         let motion_time_ms = self.motion_window_end(time_ms).map(|end| time_ms.min(end));
-        if !cue.active_at(time_ms) {
+        let Some(index) = self.playback.active(current, time_ms) else {
             return blank(scroll, motion_time_ms, glide);
-        }
+        };
+        let timing = &self.playback.cues[index];
         Scene {
-            active_cue: Some(next - 1),
+            active_cue: Some(index),
             scroll: if self.layout == Layout::Stage {
-                cue.target as f32
+                self.cues[index].target as f32
             } else {
                 scroll
             },
-            highlighted_through_ms: cue.syllable_offsets[..next_syllable]
-                .last()
-                .copied()
-                .unwrap_or(i64::MIN),
+            highlighted_through_ms: timing.highlighted_through(time_ms - timing.time_ms as f64),
             motion_time_ms,
             glide,
         }
@@ -916,7 +715,7 @@ impl Renderer {
             .partition_point(|row| row.top + 2.0 * self.line_height < -(self.focus - min_scroll));
         let last_top = self.viewport.height as f32 - (self.focus - max_scroll) + self.line_height;
         let last_top = scene.motion_time_ms.map_or(last_top, |time_ms| {
-            let cue = self.next_cue(time_ms) - 1;
+            let cue = self.playback.current(time_ms).expect("stage cue is active");
             last_top.max((last_top + self.lift_distance as f32).min(self.cues[cue].bottom))
         });
         let width = self.viewport.width as usize;
@@ -930,7 +729,7 @@ impl Renderer {
             }
             let baseline = row.top + (self.focus - self.cue_scroll(scene, row.cue));
             let (base_y, subpixel) = SubpixelBin::new(baseline);
-            let cue = &self.cues[row.cue];
+            let cue = &self.playback.cues[row.cue];
             let cue_elapsed = scene.motion_time_ms.map(|time| time - cue.time_ms as f64);
             let lift = scene.motion_time_ms.and_then(|time_ms| {
                 let end = cue.end_ms.map_or(time_ms, |end| end as f64);
@@ -957,10 +756,10 @@ impl Renderer {
             {
                 let (ink, swipe, lit) = match (is_active, sweep) {
                     (true, Some(sweep)) => {
-                        let elapsed = cue_elapsed.unwrap_or(f64::NEG_INFINITY)
-                            - (*offset_ms).max(0) as f64
-                            + sweep.lead_ms as f64;
-                        let progress = (elapsed / sweep.duration_ms as f64).clamp(0.0, 1.0) as f32;
+                        let elapsed =
+                            cue_elapsed.unwrap_or(f64::NEG_INFINITY) - (*offset_ms).max(0) as f64;
+                        let progress =
+                            progress(elapsed + sweep.lead_ms as f64, 0, sweep.duration_ms);
                         // A one-character feather moves through the shaped glyphs.
                         let front = if sweep.whole_span {
                             progress
@@ -980,15 +779,13 @@ impl Renderer {
                     (true, None) if *offset_ms <= scene.highlighted_through_ms => {
                         (active, None, 1.0)
                     }
-                    _ if self.unsynced => (active, None, 1.0),
+                    _ if self.playback.unsynced => (active, None, 1.0),
                     _ => (inactive, None, 0.0),
                 };
                 let lift_px = if let Some((elapsed, distance)) = lift
                     && *lift_duration_ms > 0
                 {
-                    let progress = ((elapsed - (*offset_ms).max(0) as f64)
-                        / *lift_duration_ms as f64)
-                        .clamp(0.0, 1.0) as f32;
+                    let progress = progress(elapsed, *offset_ms, *lift_duration_ms);
                     distance * f64::from(self.lift_easing.sample(progress))
                 } else {
                     0.0
@@ -1099,27 +896,9 @@ impl Renderer {
     }
 }
 
-fn scroll_motions(cues: &[Keyframe], theme: &Theme, has_credits: bool) -> Vec<ScrollMotion> {
-    let lookahead = (theme.early_scroll_consider_s * 1_000.0).round() as i64;
-    let handoff = (theme.lyric_ending_threshold_s * 1_000.0).round() as i64;
-    let lyrics_count = cues.len() - usize::from(has_credits);
+fn scroll_motions(cues: &[Keyframe], theme: &Theme, playback: &Playback) -> Vec<ScrollMotion> {
     let mut motions: Vec<ScrollMotion> = Vec::with_capacity(cues.len());
-    let mut index = 0;
-    while let Some(cue) = cues.get(index) {
-        let mut time_ms = cue.time_ms;
-        if index > 0 && index < lyrics_count && handoff > 0 && cues[index - 1].active {
-            let previous = &cues[index - 1];
-            let end = previous.end_ms.unwrap_or(time_ms).min(time_ms);
-            time_ms = end.saturating_sub(handoff).max(previous.time_ms);
-        }
-        let target_index = if lookahead > 0 && index < lyrics_count {
-            cues[..lyrics_count]
-                .partition_point(|cue| cue.time_ms <= time_ms.saturating_add(lookahead))
-                .saturating_sub(1)
-                .max(index)
-        } else {
-            index
-        };
+    for (time_ms, target_index) in playback.scroll_triggers(theme) {
         let target = cues[target_index].target;
         let duration_ms = f64::from(theme.scroll_duration_ms);
         let (start, speed) = motions.last().map_or((cues[0].target, 0.0), |previous| {
@@ -1133,7 +912,6 @@ fn scroll_motions(cues: &[Keyframe], theme: &Theme, has_credits: bool) -> Vec<Sc
             start,
             speed,
         ));
-        index = target_index + 1;
     }
     motions
 }
@@ -1207,21 +985,6 @@ fn shifted_pixels(
     }
 }
 
-fn color(hex: &str) -> Option<Color> {
-    let hex = hex.strip_prefix('#')?;
-    if !matches!(hex.len(), 6 | 8) || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    let value = u32::from_str_radix(hex, 16).ok()?;
-    let rgba = if hex.len() == 6 {
-        (value << 8) | 255
-    } else {
-        value
-    };
-    let [r, g, b, a] = rgba.to_be_bytes();
-    Some(Color::rgba(r, g, b, a))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1285,7 +1048,7 @@ mod tests {
             [],
         )
         .unwrap();
-        assert!(renderer.cues[0].syllable_offsets.is_empty());
+        assert!(renderer.playback.cues[0].syllable_offsets.is_empty());
         assert!(renderer.rows[0].glyphs.iter().all(|glyph| {
             glyph.lift_duration_ms == 0
                 && glyph
@@ -1388,8 +1151,8 @@ mod tests {
             [],
         )
         .unwrap();
-        assert_eq!(renderer.credits, Some(1));
-        assert_eq!(renderer.cues[1].time_ms, 3_000);
+        assert_eq!(renderer.playback.credits, Some(1));
+        assert_eq!(renderer.playback.cues[1].time_ms, 3_000);
         assert_eq!(renderer.frame_at(Duration::from_secs(4)).active_cue, None);
         assert!(renderer.visible_cues().any(|cue| cue.cue == 1));
         for theme in [

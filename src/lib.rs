@@ -2,6 +2,7 @@
 
 mod formats;
 mod lrc;
+mod playback;
 mod renderer;
 mod theme;
 #[cfg(target_arch = "wasm32")]

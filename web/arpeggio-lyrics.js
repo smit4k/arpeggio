@@ -61,9 +61,9 @@ function cssColorHex(value) {
 }
 
 export class ArpeggioLyricsElement extends HTMLElement {
-  static observedAttributes = ["source", "layout", "current-time", "playing"];
+  static observedAttributes = ["source", "layout", "current-time", "playing", "backend"];
 
-  #config = { lyrics: null, songwriters: null, theme: null, fonts: [], layout: "scroll" };
+  #config = { lyrics: null, songwriters: null, theme: null, fonts: [], layout: "scroll", backend: "canvas" };
   #source = null;
   #host = {};
   #manualTime = 0;
@@ -92,6 +92,8 @@ export class ArpeggioLyricsElement extends HTMLElement {
   #active = null;
   #bounds = [];
   #box = null;
+  #lastDomPaint;
+  #jump = false;
 
   #facade;
 
@@ -101,14 +103,18 @@ export class ArpeggioLyricsElement extends HTMLElement {
     this.#facade = Object.freeze({
       get activeCue() { return element.#active; },
       get stageBox() { return element.#box; },
-      visibleCueBounds: () => this.#bounds.slice(),
-      relayout: () => this.#requestFrame(),
+      visibleCueBounds: () => this.#applied?.dom?.visibleCueBounds() ?? this.#bounds.slice(),
+      relayout: () => {
+        this.#applied?.dom?.refreshLayout(true);
+        this.#requestFrame();
+      },
     });
     const shadow = this.attachShadow({ mode: "open" });
     shadow.innerHTML = `
       <style>
         :host { display: block; position: relative; }
         canvas, .cues { position: absolute; inset: 0; width: 100%; height: 100%; }
+        .cues[hidden] { display: none; }
         canvas { display: block; pointer-events: none; }
         [data-theme="active_color"] { background-color: color(from var(--arpeggio-active-color) srgb r g b / alpha); }
         [data-theme="inactive_color"] { background-color: color(from var(--arpeggio-inactive-color) srgb r g b / alpha); }
@@ -157,6 +163,9 @@ export class ArpeggioLyricsElement extends HTMLElement {
   get layout() { return this.#config.layout; }
   set layout(value) { this.#configure("layout", value === "stage" ? "stage" : "scroll"); }
 
+  get backend() { return this.#config.backend; }
+  set backend(value) { this.#configure("backend", value === "dom" ? "dom" : "canvas"); }
+
   get source() { return this.#source; }
   set source(value) {
     this.#source = value;
@@ -197,6 +206,7 @@ export class ArpeggioLyricsElement extends HTMLElement {
     switch (name) {
       case "source": this.source = value; break;
       case "layout": this.layout = value; break;
+      case "backend": this.backend = value; break;
       case "playing": this.playing = value !== null; break;
       case "current-time":
         if (value?.trim()) this.currentTime = Number(value);
@@ -205,7 +215,7 @@ export class ArpeggioLyricsElement extends HTMLElement {
   }
 
   connectedCallback() {
-    for (const property of ["lyrics", "songwriters", "theme", "fonts", "layout", "source", "currentTime", "playing", "host"]) {
+    for (const property of ["lyrics", "songwriters", "theme", "fonts", "layout", "source", "currentTime", "playing", "host", "backend"]) {
       if (Object.hasOwn(this, property)) {
         const value = this[property];
         delete this[property];
@@ -224,6 +234,7 @@ export class ArpeggioLyricsElement extends HTMLElement {
     this.#motion = this.#view.matchMedia("(prefers-reduced-motion: reduce)");
     this.#motion.addEventListener("change", this.#requestFrame, { signal });
     this.#resize = new this.#view.ResizeObserver(this.#requestFrame);
+    this.#resize.observe(this);
     this.#resize.observe(this.#canvas);
     this.#intersecting = true;
     this.#intersection = new this.#view.IntersectionObserver(([entry]) => {
@@ -233,7 +244,10 @@ export class ArpeggioLyricsElement extends HTMLElement {
     this.#intersection.observe(this);
     // Stylesheet edits and media query changes can occur without a DOM mutation.
     this.#themeTimer = this.#view.setInterval(() => {
-      if (this.#attempt && !this.ownerDocument.hidden && this.#readCssTheme()) this.#requestFrame();
+      if (!this.#attempt || this.ownerDocument.hidden) return;
+      const themeChanged = this.#readCssTheme();
+      const layoutChanged = this.#applied?.dom?.refreshLayout();
+      if (themeChanged || layoutChanged) this.#requestFrame();
     }, 250);
     this.#bindMedia();
   }
@@ -279,11 +293,17 @@ export class ArpeggioLyricsElement extends HTMLElement {
   #setMedia(media) {
     if (media === this.#media) return;
     for (const event of mediaEvents) {
-      this.#media?.removeEventListener(event, this.#requestFrame);
-      media?.addEventListener(event, this.#requestFrame);
+      this.#media?.removeEventListener(event, this.#mediaUpdate);
+      media?.addEventListener(event, this.#mediaUpdate);
     }
     this.#media = media;
+    this.#jump = true;
   }
+
+  #mediaUpdate = (event) => {
+    if (event.type === "seeking" || event.type === "emptied") this.#jump = true;
+    this.#requestFrame();
+  };
 
   #requestFrame = () => {
     if (!this.#connection) return;
@@ -320,7 +340,9 @@ export class ArpeggioLyricsElement extends HTMLElement {
 
   #draw = () => {
     this.#raf = this.#timer = 0;
-    const { clientWidth, clientHeight } = this.#canvas;
+    const isDom = this.#config.backend === "dom";
+    const surface = !isDom && this.#canvas.isConnected ? this.#canvas : this;
+    const { clientWidth, clientHeight } = surface;
     if (this.#config.lyrics === null) {
       this.#attempt = undefined;
       this.#clear();
@@ -332,8 +354,8 @@ export class ArpeggioLyricsElement extends HTMLElement {
       return;
     }
     const scale = Math.min(this.#view.devicePixelRatio, 2, 1_280 / Math.max(clientWidth, clientHeight));
-    const width = Math.max(1, Math.round(clientWidth * scale));
-    const height = Math.max(1, Math.round(clientHeight * scale));
+    const width = isDom ? 0 : Math.max(1, Math.round(clientWidth * scale));
+    const height = isDom ? 0 : Math.max(1, Math.round(clientHeight * scale));
     const reduceMotion = this.#motion.matches;
     if (this.#attempt?.config !== this.#config) this.#readCssTheme();
     if (this.#attempt?.config !== this.#config || this.#attempt.cssTheme !== this.#cssTheme
@@ -351,34 +373,55 @@ export class ArpeggioLyricsElement extends HTMLElement {
 
   #paint(clientWidth, clientHeight) {
     if (this.ownerDocument.hidden) return;
-    const { renderer } = this.#applied;
+    const { renderer, dom } = this.#applied;
     const media = this.#media;
     const timeMs = this.currentTime * 1_000;
-    const scaleX = clientWidth / this.#canvas.width;
-    const scaleY = clientHeight / this.#canvas.height;
-    const cssBox = ([x, y, width, height]) => ({
-      x: x * scaleX, y: y * scaleY, width: width * scaleX, height: height * scaleY,
-    });
     let box;
     try {
       if (!(this.#host.isVisible?.() ?? this.#intersecting)) return;
       if (renderer !== this.#applied?.renderer) return;
-      const active = renderer.paint(timeMs) ?? null;
-      this.#positionButtons(renderer.visibleCueBounds(), active, cssBox);
-      const bounds = renderer.stageBox();
-      box = bounds.length ? cssBox(bounds) : null;
+      let next;
+      if (dom) {
+        const now = this.#view.performance.now();
+        const previous = this.#lastDomPaint;
+        const delta = timeMs - (previous?.timeMs ?? timeMs);
+        const expected = (now - (previous?.now ?? now)) * (media?.playbackRate ?? 1);
+        const jump = this.#jump || !previous || delta < 0
+          || (!this.playing && delta !== 0) || (!media && delta > Math.max(50, expected + 34));
+        const reduceMotion = this.#motion.matches;
+        const frame = dom.draw(timeMs, {
+          width: clientWidth, height: clientHeight, now, jump, reduceMotion,
+          animate: this.playing && !reduceMotion && !media?.seeking,
+          canSeek: this.#canSeek(),
+        });
+        this.#lastDomPaint = { timeMs, now };
+        this.#jump = false;
+        this.#active = frame.active;
+        box = frame.box;
+        next = frame.next;
+      } else {
+        const scaleX = clientWidth / this.#canvas.width;
+        const scaleY = clientHeight / this.#canvas.height;
+        const cssBox = ([x, y, width, height]) => ({
+          x: x * scaleX, y: y * scaleY, width: width * scaleX, height: height * scaleY,
+        });
+        const active = renderer.paint(timeMs) ?? null;
+        this.#positionButtons(renderer.visibleCueBounds(), active, cssBox);
+        const bounds = renderer.stageBox();
+        box = bounds.length ? cssBox(bounds) : null;
+      }
       this.#errors.delete("frame");
       if (media && this.playing && !media.seeking && media.playbackRate > 0
           && media.readyState >= media.HAVE_FUTURE_DATA) {
-        const next = renderer.nextUpdateMs(timeMs);
-        if (next !== undefined) {
-          if (next <= timeMs) {
-            this.#requestFrame();
-          } else {
-            const delay = (next - timeMs) / media.playbackRate;
-            this.#timer = this.#view.setTimeout(this.#draw, Math.max(8, Math.min(delay, 2_147_483_647)));
-          }
+        next ??= dom ? Infinity : renderer.nextUpdateMs(timeMs);
+        if (Number.isFinite(next) && next > timeMs + 0.0001) {
+          const delay = (next - timeMs) / media.playbackRate;
+          this.#timer = this.#view.setTimeout(this.#draw, Math.max(8, Math.min(delay, 2_147_483_647)));
+        } else if (Number.isFinite(next)) {
+          this.#requestFrame();
         }
+      } else if (dom && this.playing && dom.scrolling) {
+        this.#requestFrame();
       }
     } catch (error) {
       this.#errors.set("frame", error?.message ?? String(error));
@@ -389,13 +432,16 @@ export class ArpeggioLyricsElement extends HTMLElement {
 
   async #build(attempt, connection) {
     const { config, cssTheme, width, height, reduceMotion } = attempt;
-    const { lyrics, songwriters, layout, theme, fonts } = config;
+    const { lyrics, songwriters, layout, theme, fonts, backend } = config;
     const isCurrent = () => this.#attempt === attempt && this.#config === config
       && this.#cssTheme === cssTheme && this.#connection === connection;
     let phase = "connect";
     let renderer;
+    let dom;
     try {
-      const wasm = await loadWasm();
+      const [wasm, domModule] = await Promise.all([
+        loadWasm(), backend === "dom" ? import("./dom-lyrics.js") : undefined,
+      ]);
       if (!isCurrent()) return;
       phase = "lyrics";
       if (!Array.isArray(lyrics)) throw new TypeError("lyrics must be an array or null");
@@ -437,29 +483,64 @@ export class ArpeggioLyricsElement extends HTMLElement {
       }
       if (!isCurrent()) return;
       phase = "layout";
-      renderer = wasm.CanvasRenderer.fromLyrics(this.#canvas, width, height, lyricsJson, layout, themeJson, fonts,
-        songwriters ?? undefined, durationForDistance);
+      if (domModule) {
+        renderer = new wasm.PlaybackTimeline(lyricsJson, layout, themeJson, songwriters ?? undefined);
+        phase = "theme";
+        const faces = fonts.length ? JSON.parse(wasm.domFontFaces(fonts)) : [];
+        const view = JSON.parse(renderer.timelineJson());
+        const loadedFonts = await domModule.loadDomFonts(this.ownerDocument, view.theme.font, fonts, faces);
+        if (!isCurrent()) {
+          renderer.free();
+          return;
+        }
+        phase = "layout";
+        dom = new domModule.DomLyricsView(this.ownerDocument, renderer, view, {
+          stage: layout === "stage", seek: (time) => this.#seek(time), fonts: loadedFonts, durationForDistance,
+        });
+      } else {
+        renderer = wasm.CanvasRenderer.fromLyrics(this.#canvas, width, height, lyricsJson, layout, themeJson, fonts,
+          songwriters ?? undefined, durationForDistance);
+      }
       const previous = this.#applied;
       const newLyrics = previous?.config.lyrics !== lyrics;
       const credits = renderer.creditsLabel();
       const newCredits = previous?.credits !== credits;
+      const backendChanged = previous?.config.backend !== backend;
       let info = previous?.info;
-      if (newLyrics || newCredits) {
-        const { cues, unsynced } = JSON.parse(renderer.timelineJson());
+      if (newLyrics || newCredits || backendChanged) {
+        const { cues, unsynced } = dom?.info ?? JSON.parse(renderer.timelineJson());
         const lineCount = cues.reduce((count, cue) => count + cue.lines.length, 0);
         const timed = JSON.parse(lyricsJson).some((line) => line.text.trim() && line.syllables?.length);
         info = { lineCount, syncType: timed ? "syllable" : lineCount && !unsynced ? "line" : "none" };
-        this.#buildButtons(cues, unsynced, credits);
+        this.#buildButtons(dom ? [] : cues, unsynced, dom ? undefined : credits);
       }
-      this.#applied = { config, renderer, info, credits };
-      previous?.renderer.free();
+      if (dom) {
+        const preserveFocus = previous?.dom?.hasFocus || this.#controls.contains(this.shadowRoot.activeElement);
+        dom.connect(this.shadowRoot, this.#requestFrame, preserveFocus);
+        this.#controls.hidden = true;
+        if (this.#canvas.isConnected) {
+          this.#canvas.remove();
+          if (previous && !previous.dom) this.#canvas.width = this.#canvas.height = 0;
+        }
+        this.#lastDomPaint = undefined;
+      } else if (!this.#canvas.isConnected) {
+        this.#controls.hidden = false;
+        this.shadowRoot.insertBefore(this.#canvas, this.#controls);
+        if (previous?.dom?.hasFocus) this.#controls.focus({ preventScroll: true });
+      }
+      this.#applied = { config, renderer, dom, info, credits };
+      if (previous?.dom) previous.dom.free();
+      else previous?.renderer.free();
       for (const recovered of ["connect", "lyrics", "theme", "layout"]) this.#errors.delete(recovered);
-      if (newLyrics || newCredits || previous.config.theme !== theme || previous.config.fonts !== fonts) {
+      if (newLyrics || newCredits || backendChanged || previous.config.theme !== theme || previous.config.fonts !== fonts) {
         this.#loaded = { ...info };
       }
       this.#requestFrame();
     } catch (error) {
-      if (renderer && this.#applied?.renderer !== renderer) renderer.free();
+      if (renderer && this.#applied?.renderer !== renderer) {
+        if (dom) dom.free();
+        else renderer.free();
+      }
       if (!isCurrent()) return;
       if (error?.name === "LyricsError") phase = "lyrics";
       if (error?.name === "ThemeError") phase = "theme";
@@ -469,11 +550,16 @@ export class ArpeggioLyricsElement extends HTMLElement {
 
   #clear() {
     if (!this.#applied) return;
-    this.#applied.renderer.free();
+    const { dom, renderer } = this.#applied;
+    if (dom) dom.free();
+    else {
+      renderer.free();
+      this.#canvas.getContext("2d").clearRect(0, 0, this.#canvas.width, this.#canvas.height);
+    }
+    this.#lastDomPaint = undefined;
     this.#applied = undefined;
     this.#loaded = undefined;
     this.#errors.delete("frame");
-    this.#canvas.getContext("2d").clearRect(0, 0, this.#canvas.width, this.#canvas.height);
     this.#buildButtons([]);
     this.#setStageBox(null);
   }
@@ -507,8 +593,7 @@ export class ArpeggioLyricsElement extends HTMLElement {
   #positionButtons(packed, active, cssBox) {
     const visible = new Set();
     const bounds = [];
-    const canSeek = Boolean(this.#host.seek) || !this.#media
-      || (this.#media.readyState >= this.#media.HAVE_METADATA && !this.#media.error);
+    const canSeek = this.#canSeek();
     for (let i = 0; i < packed.length; i += 5) {
       const cue = packed[i];
       const button = this.#buttons.get(cue);
@@ -540,6 +625,11 @@ export class ArpeggioLyricsElement extends HTMLElement {
     this.#active = active;
   }
 
+  #canSeek() {
+    return Boolean(this.#host.seek) || !this.#media
+      || (this.#media.readyState >= this.#media.HAVE_METADATA && !this.#media.error);
+  }
+
   #seek(timeS) {
     try {
       if (this.#host.seek) {
@@ -550,6 +640,7 @@ export class ArpeggioLyricsElement extends HTMLElement {
       } else {
         this.currentTime = timeS;
       }
+      this.#jump = true;
       this.#errors.delete("seek");
       this.#requestFrame();
       this.#emit("line-click", { timeS });

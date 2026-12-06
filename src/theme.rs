@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::RenderError;
+
 /// Easing applied to the upward motion of a syllable lift.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -105,10 +107,82 @@ impl Default for Theme {
 }
 
 impl Theme {
+    pub(crate) fn validate(&self) -> Result<(), RenderError> {
+        for (name, value, range) in [
+            ("text_size", self.text_size, 1.0..=256.0),
+            ("line_spacing", self.line_spacing, 1.0..=4.0),
+            ("focus_position", self.focus_position, 0.0..=1.0),
+            ("syllable_lift_px", self.syllable_lift_px, 0.0..=f32::MAX),
+        ] {
+            if !range.contains(&value) {
+                return Err(RenderError::Theme(name));
+            }
+        }
+        for (field, value, min, max) in [
+            ("swipe_lead_ratio", self.swipe_lead_ratio, 0.0, 1.0),
+            (
+                "swipe_duration_ratio",
+                self.swipe_duration_ratio,
+                0.0,
+                f64::MAX,
+            ),
+            (
+                "lyric_ending_threshold_s",
+                self.lyric_ending_threshold_s,
+                0.0,
+                f64::MAX,
+            ),
+            (
+                "early_scroll_consider_s",
+                self.early_scroll_consider_s,
+                0.0,
+                f64::MAX,
+            ),
+            (
+                "passive_scroll_seconds_per_line",
+                self.passive_scroll_seconds_per_line.unwrap_or(3.5),
+                0.001,
+                f64::from(u32::MAX),
+            ),
+        ] {
+            if !(min..=max).contains(&value) {
+                return Err(RenderError::Theme(field));
+            }
+        }
+        for (name, hex) in [
+            ("background", &self.background),
+            ("inactive_color", &self.inactive_color),
+            ("active_color", &self.active_color),
+        ] {
+            if rgba(hex).is_none() {
+                return Err(RenderError::Theme(name));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn highlight_colors_differ(&self) -> bool {
+        rgba(&self.inactive_color) != rgba(&self.active_color)
+    }
+
     /// The configured time spent per untimed line, in milliseconds.
     pub fn passive_scroll_ms(&self) -> Option<f64> {
         self.passive_scroll_enabled
             .unwrap_or(self.passive_scroll_seconds_per_line.is_some())
             .then(|| self.passive_scroll_seconds_per_line.unwrap_or(3.5) * 1_000.0)
     }
+}
+
+pub(crate) fn rgba(hex: &str) -> Option<[u8; 4]> {
+    let hex = hex.strip_prefix('#')?;
+    if !matches!(hex.len(), 6 | 8) || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u32::from_str_radix(hex, 16).ok()?;
+    let rgba = if hex.len() == 6 {
+        (value << 8) | 255
+    } else {
+        value
+    };
+    Some(rgba.to_be_bytes())
 }

@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, ImageData};
 
-use crate::{Cue, Diagnostic, Layout, Lyric, LyricFormat, Renderer, Theme, Timeline, Viewport};
+use crate::{
+    Cue, Diagnostic, Layout, Lyric, LyricFormat, Renderer, Theme, Timeline, Viewport,
+    playback::{Playback, progress},
+};
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -71,19 +74,8 @@ impl CanvasRenderer {
         songwriters: Option<String>,
         scroll_duration: Option<Function>,
     ) -> Result<CanvasRenderer, JsValue> {
-        let lyrics = serde_json::from_str(lyrics_json).map_err(lyrics_error)?;
-        let mut timeline = match lyrics {
-            LyricsInput::Timed(lines) => Timeline::from_lyrics(lines).map_err(lyrics_error)?,
-            LyricsInput::Untimed(lines) => {
-                Timeline::from_unsynced(lines.into_iter().map(|line| line.text).collect())
-            }
-        };
-        timeline.songwriters = songwriters;
-        let layout = match layout {
-            "scroll" => Layout::Scroll,
-            "stage" => Layout::Stage,
-            _ => return Err(js_error("layout must be scroll or stage")),
-        };
+        let timeline = structured_timeline(lyrics_json, songwriters)?;
+        let layout = parse_layout(layout)?;
         Self::with_timeline(
             canvas,
             Viewport { width, height },
@@ -251,6 +243,274 @@ impl CanvasRenderer {
             pixels,
             needs_paint: true,
         })
+    }
+}
+
+/// Normalized lyric cues and absolute-time state for views that do their own text layout.
+#[wasm_bindgen]
+pub struct PlaybackTimeline {
+    timeline: Timeline,
+    playback: Playback,
+    credits: Option<Cue>,
+    theme: Theme,
+    scrolls: Vec<(i64, usize)>,
+}
+
+#[wasm_bindgen]
+impl PlaybackTimeline {
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        lyrics_json: &str,
+        layout: &str,
+        theme_json: Option<String>,
+        songwriters: Option<String>,
+    ) -> Result<PlaybackTimeline, JsValue> {
+        let timeline = structured_timeline(lyrics_json, songwriters)?;
+        let layout = parse_layout(layout)?;
+        let theme: Theme = theme_json.map_or(Ok(Theme::default()), |json| {
+            serde_json::from_str(&json).map_err(theme_error)
+        })?;
+        theme.validate().map_err(theme_error)?;
+        let credits = Playback::credits_cue(&timeline, layout, &theme);
+        let playback = Playback::new(&timeline, layout, &theme, credits.as_ref());
+        let scrolls = if layout == Layout::Scroll && !playback.unsynced {
+            playback.scroll_triggers(&theme)
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            timeline,
+            playback,
+            credits,
+            theme,
+            scrolls,
+        })
+    }
+
+    #[wasm_bindgen(js_name = creditsLabel)]
+    pub fn credits_label(&self) -> Option<String> {
+        self.credits.as_ref().map(|cue| cue.lines[0].clone())
+    }
+
+    /// Text runs contain complete Unicode text and the timing used by both renderers.
+    #[wasm_bindgen(js_name = timelineJson)]
+    pub fn timeline_json(&self) -> Result<String, JsValue> {
+        #[derive(Serialize)]
+        struct TextRun<'a> {
+            text: &'a str,
+            offset_ms: Option<i64>,
+            highlight_ms: i64,
+            lead_ms: i64,
+            lift_ms: i64,
+            whole_span: bool,
+        }
+        #[derive(Serialize)]
+        struct ViewCue<'a> {
+            time_ms: i64,
+            end_ms: Option<i64>,
+            lines: &'a [String],
+            runs: Vec<Vec<TextRun<'a>>>,
+            credits: bool,
+        }
+        #[derive(Serialize)]
+        struct View<'a> {
+            cues: Vec<ViewCue<'a>>,
+            unsynced: bool,
+            theme: &'a Theme,
+        }
+        let cues = self
+            .timeline
+            .cues()
+            .iter()
+            .chain(self.credits.as_ref())
+            .zip(&self.playback.cues)
+            .enumerate()
+            .map(|(index, (cue, timing))| {
+                let runs = timing
+                    .lines
+                    .iter()
+                    .zip(&cue.lines)
+                    .map(|(runs, text)| {
+                        runs.iter()
+                            .map(|run| TextRun {
+                                text: &text[run.bytes.clone()],
+                                offset_ms: (run.offset_ms != i64::MIN).then_some(run.offset_ms),
+                                highlight_ms: run.highlight_ms,
+                                lead_ms: run.lead_ms,
+                                lift_ms: run.lift_ms,
+                                whole_span: run.whole_span,
+                            })
+                            .collect()
+                    })
+                    .collect();
+                ViewCue {
+                    time_ms: cue.time_ms,
+                    end_ms: timing.end_ms,
+                    lines: &cue.lines,
+                    runs,
+                    credits: Some(index) == self.playback.credits,
+                }
+            })
+            .collect();
+        serde_json::to_string(&View {
+            cues,
+            unsynced: self.playback.unsynced,
+            theme: &self.theme,
+        })
+        .map_err(js_error)
+    }
+
+    /// Returns the active cue (-1 for none), scroll position, next update (infinity when
+    /// idle), current cue (-1 before the first cue), then [highlight, lift, glow] per active run.
+    #[wasm_bindgen(js_name = stateAt)]
+    pub fn state_at(&self, time_ms: f64) -> Result<Vec<f64>, JsValue> {
+        let time_ms = playback_time(time_ms)?.as_nanos() as f64 / 1_000_000.0;
+        let current = self.playback.current(time_ms);
+        let active = self.playback.active(current, time_ms);
+        let next = current.map_or(0, |index| index + 1);
+        let next_scroll = self
+            .scrolls
+            .partition_point(|&(start, _)| start as f64 <= time_ms);
+        let mut update = if self.playback.unsynced {
+            f64::INFINITY
+        } else {
+            self.playback
+                .cues
+                .get(next)
+                .map_or(f64::INFINITY, |cue| cue.time_ms as f64)
+        };
+        let position = if self.playback.unsynced {
+            let position = self.playback.passive_position(time_ms);
+            if self.playback.passive_scroll_ms.is_some()
+                && position < self.playback.cues.len().saturating_sub(1) as f64
+            {
+                update = time_ms;
+            }
+            position
+        } else {
+            if let Some(&(start, _)) = self.scrolls.get(next_scroll) {
+                update = update.min(start as f64);
+            }
+            next_scroll
+                .checked_sub(1)
+                .map_or(0.0, |i| self.scrolls[i].1 as f64)
+        };
+        let index = |index: Option<usize>| index.map_or(-1.0, |index| index as f64);
+        let mut state = vec![index(active), position, update, index(current)];
+        if let Some(active) = active {
+            let cue = &self.playback.cues[active];
+            let elapsed = time_ms - cue.time_ms as f64;
+            if let Some(end) = cue.end_ms {
+                update = update.min(end as f64);
+            }
+            let highlighted_through = cue.highlighted_through(elapsed);
+            for run in cue.lines.iter().flatten() {
+                let since_start = elapsed - run.offset_ms.max(0) as f64;
+                let (highlight, lift, glow) = (
+                    if run.highlight_ms > 0 {
+                        progress(since_start + run.lead_ms as f64, 0, run.highlight_ms)
+                    } else if run.offset_ms <= highlighted_through {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    if run.lift_ms > 0 {
+                        self.theme.syllable_lift_easing.sample(progress(
+                            elapsed,
+                            run.offset_ms,
+                            run.lift_ms,
+                        ))
+                    } else {
+                        0.0
+                    },
+                    if run.glow_ms > 0 && since_start >= 0.0 {
+                        1.0 - progress(elapsed, run.offset_ms, run.glow_ms)
+                    } else {
+                        0.0
+                    },
+                );
+                if let Some((start, end)) = run.motion_window(cue.time_ms, cue.end_ms)
+                    && time_ms < end as f64
+                {
+                    update = update.min(time_ms.max(start as f64));
+                }
+                state.extend([f64::from(highlight), f64::from(lift), f64::from(glow)]);
+            }
+            if let Some(next) = cue.next_syllable(elapsed) {
+                update = update.min(next as f64);
+            }
+            state[2] = update;
+        }
+        Ok(state)
+    }
+}
+
+/// Family and style information for browser loading of the supplied font files.
+#[wasm_bindgen(js_name = domFontFaces)]
+pub fn dom_font_faces(fonts: Array) -> Result<String, JsValue> {
+    use cosmic_text::fontdb::{Database, Style};
+
+    #[derive(Serialize)]
+    struct Face<'a> {
+        file: usize,
+        family: &'a str,
+        weight: u16,
+        style: &'static str,
+    }
+
+    let mut databases = Vec::new();
+    for font in fonts.iter() {
+        let bytes = font
+            .dyn_into::<Uint8Array>()
+            .map_err(|_| theme_error("fonts must be Uint8Array values"))?;
+        let mut db = Database::new();
+        db.load_font_data(bytes.to_vec());
+        if db.is_empty() {
+            return Err(theme_error("could not load a supplied font"));
+        }
+        databases.push(db);
+    }
+    let faces: Vec<_> = databases
+        .iter()
+        .enumerate()
+        .flat_map(|(file, db)| {
+            db.faces().flat_map(move |face| {
+                face.families.iter().map(move |(family, _)| Face {
+                    file,
+                    family,
+                    weight: face.weight.0,
+                    style: match face.style {
+                        Style::Normal => "normal",
+                        Style::Italic => "italic",
+                        Style::Oblique => "oblique",
+                    },
+                })
+            })
+        })
+        .collect();
+    serde_json::to_string(&faces).map_err(js_error)
+}
+
+fn structured_timeline(
+    lyrics_json: &str,
+    songwriters: Option<String>,
+) -> Result<Timeline, JsValue> {
+    let lyrics = serde_json::from_str(lyrics_json).map_err(lyrics_error)?;
+    let mut timeline = match lyrics {
+        LyricsInput::Timed(lines) => Timeline::from_lyrics(lines).map_err(lyrics_error)?,
+        LyricsInput::Untimed(lines) => {
+            Timeline::from_unsynced(lines.into_iter().map(|line| line.text).collect())
+        }
+    };
+    timeline.songwriters = songwriters;
+    Ok(timeline)
+}
+
+fn parse_layout(layout: &str) -> Result<Layout, JsValue> {
+    match layout {
+        "scroll" => Ok(Layout::Scroll),
+        "stage" => Ok(Layout::Stage),
+        _ => Err(js_error("layout must be scroll or stage")),
     }
 }
 
