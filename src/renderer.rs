@@ -14,12 +14,24 @@ pub struct Viewport {
     pub height: u32,
 }
 
+/// The visible part of a lyric group in the most recently rendered frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CueBounds {
+    pub cue: usize,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
 pub struct Frame<'a> {
     pub viewport: Viewport,
     /// Row-major RGBA bytes with opaque alpha.
     pub rgba: &'a [u8],
     /// Index into `Timeline::cues()`, or `None` during an instrumental break.
     pub active_cue: Option<usize>,
+    /// Whether this call redrew the pixel buffer.
+    pub redrawn: bool,
 }
 
 #[derive(Debug, Error)]
@@ -63,6 +75,9 @@ struct Glyph {
 struct Keyframe {
     time_ms: i64,
     active: bool,
+    top: f32,
+    bottom: f32,
+    width: f32,
     syllable_offsets: Vec<i64>,
     start: f64,
     target: f64,
@@ -70,6 +85,11 @@ struct Keyframe {
 }
 
 impl Keyframe {
+    fn next_syllable(&self, elapsed: f64) -> usize {
+        self.syllable_offsets
+            .partition_point(|&offset| offset as f64 <= elapsed)
+    }
+
     fn motion(&self, time_ms: f64, duration_ms: f64) -> (f64, f64) {
         let elapsed = time_ms - self.time_ms as f64;
         if elapsed >= duration_ms {
@@ -158,6 +178,7 @@ impl Renderer {
         let mut top = 0.0;
         for (index, cue) in timeline.cues().iter().enumerate() {
             let group_top = top;
+            let mut group_width = 0.0_f32;
             let mut syllable_offsets = Vec::new();
             for (line_index, text) in cue.lines.iter().enumerate() {
                 let spans = timeline.syllables(index, line_index);
@@ -176,6 +197,7 @@ impl Renderer {
                 buffer.shape_until_scroll(&mut fonts, false);
                 let mut bottom: f32 = 0.0;
                 for line in buffer.layout_runs() {
+                    group_width = group_width.max(line.line_w);
                     let glyphs = line
                         .glyphs
                         .iter()
@@ -216,6 +238,9 @@ impl Renderer {
             cues.push(Keyframe {
                 time_ms: cue.time_ms,
                 active: !cue.lines.is_empty(),
+                top: group_top,
+                bottom: top,
+                width: group_width.min(width * 0.8),
                 syllable_offsets,
                 start,
                 target,
@@ -242,7 +267,8 @@ impl Renderer {
     /// Returns the frame at an exact playback time, independent of previous calls.
     pub fn frame_at(&mut self, time: Duration) -> Frame<'_> {
         let scene = self.scene_at(time);
-        if self.last_frame != Some(scene) {
+        let redrawn = self.last_frame != Some(scene);
+        if redrawn {
             self.draw(scene);
             self.last_frame = Some(scene);
         }
@@ -250,14 +276,63 @@ impl Renderer {
             viewport: self.viewport,
             rgba: self.pixels.as_flattened(),
             active_cue: scene.active_cue,
+            redrawn,
         }
+    }
+
+    /// Visible lyric hit areas in viewport pixels. Instrumental breaks have no hit area.
+    pub fn visible_cues(&self) -> impl Iterator<Item = CueBounds> + '_ {
+        let offset = self.last_frame.map(|scene| self.focus - scene.scroll);
+        let first = offset.map_or(self.cues.len(), |offset| {
+            self.cues.partition_point(|cue| cue.bottom + offset <= 0.0)
+        });
+        let offset = offset.unwrap_or_default();
+        let height = self.viewport.height as f32;
+        self.cues[first..]
+            .iter()
+            .take_while(move |cue| cue.top + offset < height)
+            .enumerate()
+            .filter(|(_, cue)| cue.width > 0.0)
+            .map(move |(index, cue)| {
+                let y = (cue.top + offset).max(0.0);
+                CueBounds {
+                    cue: first + index,
+                    x: self.viewport.width as f32 * 0.1,
+                    y,
+                    width: cue.width,
+                    height: (cue.bottom + offset).min(height) - y,
+                }
+            })
+    }
+
+    /// Returns the current time during a scroll, or the next cue or syllable timestamp.
+    /// Returns `None` when the frame will stay static for the rest of playback.
+    pub fn next_update(&self, time: Duration) -> Option<Duration> {
+        let time_ms = time.as_nanos() as f64 / 1_000_000.0;
+        let next = self.next_cue(time_ms);
+        let mut update_ms = self.cues.get(next).map(|cue| cue.time_ms);
+        if let Some(current) = next.checked_sub(1) {
+            let cue = &self.cues[current];
+            let elapsed = time_ms - cue.time_ms as f64;
+            if cue.start != cue.target && elapsed < self.scroll_duration_ms {
+                return Some(time);
+            }
+            if let Some(&offset) = cue.syllable_offsets.get(cue.next_syllable(elapsed)) {
+                let syllable_ms = cue.time_ms + offset;
+                update_ms = Some(update_ms.map_or(syllable_ms, |next| next.min(syllable_ms)));
+            }
+        }
+        update_ms.map(|ms| Duration::from_millis(ms as u64))
+    }
+
+    fn next_cue(&self, time_ms: f64) -> usize {
+        self.cues
+            .partition_point(|cue| cue.time_ms as f64 <= time_ms)
     }
 
     fn scene_at(&self, time: Duration) -> Scene {
         let time_ms = time.as_nanos() as f64 / 1_000_000.0;
-        let next = self
-            .cues
-            .partition_point(|cue| cue.time_ms as f64 <= time_ms);
+        let next = self.next_cue(time_ms);
         if next == 0 {
             return Scene {
                 active_cue: None,
@@ -267,9 +342,7 @@ impl Renderer {
         }
         let cue = &self.cues[next - 1];
         let elapsed = time_ms - cue.time_ms as f64;
-        let next_syllable = cue
-            .syllable_offsets
-            .partition_point(|&offset| offset as f64 <= elapsed);
+        let next_syllable = cue.next_syllable(elapsed);
         Scene {
             active_cue: cue.active.then_some(next - 1),
             scroll: cue.motion(time_ms, self.scroll_duration_ms).0 as f32,
@@ -390,6 +463,49 @@ mod tests {
     }
 
     #[test]
+    fn lyric_hit_areas_follow_wrapped_lines_and_exclude_breaks() {
+        let mut renderer = fixture(&Theme::default());
+        let at = Duration::from_millis;
+        assert!(renderer.visible_cues().next().is_none());
+
+        renderer.frame_at(at(1200));
+        let before = renderer
+            .visible_cues()
+            .find(|bounds| bounds.cue == 1)
+            .unwrap();
+        assert_eq!(before.x, 64.0);
+        assert!(before.height >= 2.0 * renderer.line_height - 0.001);
+
+        renderer.frame_at(at(1400));
+        let during = renderer
+            .visible_cues()
+            .find(|bounds| bounds.cue == 1)
+            .unwrap();
+        assert!(during.y < before.y);
+        assert_eq!(during.width, before.width);
+
+        renderer.frame_at(at(2650));
+        let visible: Vec<_> = renderer.visible_cues().collect();
+        assert!(visible.iter().all(|bounds| bounds.cue != 6));
+        assert!(visible.iter().all(|bounds| {
+            bounds.y >= 0.0 && bounds.height > 0.0 && bounds.height <= 360.0 - bounds.y
+        }));
+    }
+
+    #[test]
+    fn schedules_frames_only_during_motion_or_at_a_cue() {
+        let mut renderer = fixture(&Theme::default());
+        let at = Duration::from_millis;
+        assert_eq!(renderer.next_update(at(0)), Some(at(400)));
+        assert_eq!(renderer.next_update(at(400)), Some(at(1200)));
+        assert_eq!(renderer.next_update(at(1201)), Some(at(1201)));
+        assert_eq!(renderer.next_update(at(1450)), Some(at(2000)));
+        assert_eq!(renderer.next_update(at(6000)), None);
+        assert!(renderer.frame_at(at(1500)).redrawn);
+        assert!(!renderer.frame_at(at(1501)).redrawn);
+    }
+
+    #[test]
     fn inline_timing_changes_highlight_without_scrolling() {
         let timeline = Timeline::parse(include_str!("../fixtures/chorus-syllables.lrc"));
         assert!(timeline.diagnostics.is_empty());
@@ -404,6 +520,7 @@ mod tests {
         )
         .unwrap();
         let at = Duration::from_millis;
+        assert_eq!(renderer.next_update(at(649)), Some(at(650)));
         let before = renderer.frame_at(at(649)).rgba.to_vec();
         let count_active = |rgba: &[u8]| {
             rgba.chunks_exact(4)

@@ -3,7 +3,9 @@
 mod lrc;
 mod renderer;
 mod theme;
+#[cfg(target_arch = "wasm32")]
+mod wasm;
 
 pub use lrc::{Cue, Diagnostic, Syllable, Timeline};
-pub use renderer::{Frame, RenderError, Renderer, Viewport};
+pub use renderer::{CueBounds, Frame, RenderError, Renderer, Viewport};
 pub use theme::Theme;

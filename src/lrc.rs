@@ -1,7 +1,9 @@
 use std::{collections::BTreeMap, time::Duration};
 
+use serde::Serialize;
+
 /// One event. All its lines come into focus together. Empty events clear the highlight.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Cue {
     /// Offset-adjusted milliseconds from the start of playback. May be negative.
     pub time_ms: i64,
@@ -17,7 +19,7 @@ pub struct Syllable {
     pub offset_ms: i64,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Diagnostic {
     /// One-based source line number.
     pub line: usize,

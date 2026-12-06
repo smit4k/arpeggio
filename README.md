@@ -24,6 +24,33 @@ Lyrics are left-aligned. Enhanced LRC uses inline timestamps such as
 `[00:01.40]<00:01.40>Fol<00:01.56>low`. The line comes into focus at its
 bracketed timestamp, and each syllable lights up at its inline timestamp.
 
+## WASM binding
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
+./scripts/build-web.sh
+```
+
+The build writes the browser bundle to `web/pkg`. Pass your app's playback
+time to the binding to paint to its canvas.
+
+```js
+import init, { CanvasRenderer } from "./pkg/arpeggio.js";
+
+await init();
+const lyrics = new CanvasRenderer(canvas, 960, 540, lrcText, themeJson);
+const activeCue = lyrics.paint(playbackTimeMs);
+```
+
+The theme JSON and a final argument containing an array of font
+`Uint8Array`s are optional. Use `timelineJson()` to build accessible seek
+controls. After painting, `visibleCueBounds()` returns packed
+`[cueIndex, x, y, width, height]` bounds in canvas pixels.
+`nextUpdateMs(time)` returns the current time during motion, the
+next timestamp during a still frame, or `undefined` when there is no further
+update. Reuse the renderer across frames and call `free()` when replacing it.
+
 ## Theme
 
 Pass a JSON file with `--theme theme.json`. Omitted fields use the built-in
