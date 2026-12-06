@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use cosmic_text::{
-    Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, PhysicalGlyph, Shaping, SubpixelBin,
-    SwashCache, Weight, Wrap, fontdb,
+    Align, Attrs, Buffer, Color, Family, FeatureTag, FontFeatures, FontSystem, Metrics,
+    PhysicalGlyph, Shaping, SubpixelBin, SwashCache, Weight, Wrap, fontdb,
 };
 use thiserror::Error;
 
@@ -52,12 +52,18 @@ pub struct Renderer {
 struct Row {
     cue: usize,
     top: f32,
-    glyphs: Vec<PhysicalGlyph>,
+    glyphs: Vec<Glyph>,
+}
+
+struct Glyph {
+    physical: PhysicalGlyph,
+    offset_ms: i64,
 }
 
 struct Keyframe {
     time_ms: i64,
     active: bool,
+    syllable_offsets: Vec<i64>,
     start: f64,
     target: f64,
     slope: f64,
@@ -84,6 +90,7 @@ impl Keyframe {
 struct Scene {
     active_cue: Option<usize>,
     scroll: f32,
+    highlighted_through_ms: i64,
 }
 
 impl Renderer {
@@ -140,14 +147,32 @@ impl Renderer {
         let attrs = Attrs::new()
             .family(Family::Name(&theme.font))
             .weight(Weight::SEMIBOLD);
+        // Keep optional ligatures from joining separately timed syllables.
+        let mut features = FontFeatures::new();
+        features.disable(FeatureTag::new(b"liga"));
+        features.disable(FeatureTag::new(b"clig"));
+        let timed_attrs = attrs.clone().font_features(features);
 
         let mut rows = Vec::new();
         let mut cues: Vec<Keyframe> = Vec::with_capacity(timeline.cues().len());
         let mut top = 0.0;
         for (index, cue) in timeline.cues().iter().enumerate() {
             let group_top = top;
-            for text in &cue.lines {
-                buffer.set_text(text, &attrs, Shaping::Advanced, Some(Align::Center));
+            let mut syllable_offsets = Vec::new();
+            for (line_index, text) in cue.lines.iter().enumerate() {
+                let spans = timeline.syllables(index, line_index);
+                let line_attrs = if spans.is_empty() {
+                    &attrs
+                } else {
+                    &timed_attrs
+                };
+                syllable_offsets.extend(
+                    spans
+                        .iter()
+                        .filter(|span| span.byte_start < text.len())
+                        .map(|span| span.offset_ms),
+                );
+                buffer.set_text(text, line_attrs, Shaping::Advanced, Some(Align::Left));
                 buffer.shape_until_scroll(&mut fonts, false);
                 let mut bottom: f32 = 0.0;
                 for line in buffer.layout_runs() {
@@ -155,7 +180,14 @@ impl Renderer {
                         .glyphs
                         .iter()
                         .map(|glyph| {
-                            glyph.physical((width * 0.1, line.line_y - line.line_top), 1.0)
+                            let next = spans.partition_point(|span| span.byte_start <= glyph.start);
+                            let offset_ms =
+                                spans[..next].last().map_or(i64::MIN, |span| span.offset_ms);
+                            Glyph {
+                                physical: glyph
+                                    .physical((width * 0.1, line.line_y - line.line_top), 1.0),
+                                offset_ms,
+                            }
                         })
                         .collect();
                     rows.push(Row {
@@ -179,9 +211,12 @@ impl Renderer {
             } else {
                 max_slope
             };
+            syllable_offsets.sort_unstable();
+            syllable_offsets.dedup();
             cues.push(Keyframe {
                 time_ms: cue.time_ms,
                 active: !cue.lines.is_empty(),
+                syllable_offsets,
                 start,
                 target,
                 slope,
@@ -227,12 +262,21 @@ impl Renderer {
             return Scene {
                 active_cue: None,
                 scroll: self.cues.first().map_or(0.0, |cue| cue.target as f32),
+                highlighted_through_ms: i64::MIN,
             };
         }
         let cue = &self.cues[next - 1];
+        let elapsed = time_ms - cue.time_ms as f64;
+        let next_syllable = cue
+            .syllable_offsets
+            .partition_point(|&offset| offset as f64 <= elapsed);
         Scene {
             active_cue: cue.active.then_some(next - 1),
             scroll: cue.motion(time_ms, self.scroll_duration_ms).0 as f32,
+            highlighted_through_ms: cue.syllable_offsets[..next_syllable]
+                .last()
+                .copied()
+                .unwrap_or(i64::MIN),
         }
     }
 
@@ -254,13 +298,18 @@ impl Renderer {
             .iter()
             .take_while(|row| row.top < last_top)
         {
-            let ink = if scene.active_cue == Some(row.cue) {
-                active
-            } else {
-                inactive
-            };
+            let is_active = scene.active_cue == Some(row.cue);
             let (y, subpixel) = SubpixelBin::new(row.top + offset);
-            for glyph in &row.glyphs {
+            for Glyph {
+                physical: glyph,
+                offset_ms,
+            } in &row.glyphs
+            {
+                let ink = if is_active && *offset_ms <= scene.highlighted_through_ms {
+                    active
+                } else {
+                    inactive
+                };
                 let mut key = glyph.cache_key;
                 key.y_bin = subpixel;
                 self.glyph_cache
@@ -314,6 +363,8 @@ mod tests {
     fn backward_seek_matches_playback_and_break_clears_highlighting() {
         let mut renderer = fixture(&Theme::default());
         assert!(renderer.rows.iter().filter(|row| row.cue == 1).count() > 1);
+        assert_eq!(renderer.rows[0].glyphs[0].physical.x, 64);
+        assert_eq!(renderer.rows[1].glyphs[0].physical.x, 64);
         let at = |ms| Duration::from_millis(ms);
         for i in 0..120 {
             renderer.frame_at(Duration::from_secs_f64(f64::from(i) / 60.0));
@@ -336,6 +387,38 @@ mod tests {
                 .any(|pixel| pixel == [247, 240, 224, 255])
         );
         assert_eq!(renderer.frame_at(at(2133)).rgba, pixels);
+    }
+
+    #[test]
+    fn inline_timing_changes_highlight_without_scrolling() {
+        let timeline = Timeline::parse(include_str!("../fixtures/chorus-syllables.lrc"));
+        assert!(timeline.diagnostics.is_empty());
+        let mut renderer = Renderer::new(
+            &timeline,
+            Viewport {
+                width: 640,
+                height: 360,
+            },
+            &Theme::default(),
+            [],
+        )
+        .unwrap();
+        let at = Duration::from_millis;
+        let before = renderer.frame_at(at(649)).rgba.to_vec();
+        let count_active = |rgba: &[u8]| {
+            rgba.chunks_exact(4)
+                .filter(|pixel| *pixel == [247, 240, 224, 255])
+                .count()
+        };
+        assert!(count_active(&before) > 0);
+        let next = renderer.frame_at(at(650));
+        assert_eq!(next.active_cue, Some(0));
+        assert!(count_active(next.rgba) > count_active(&before));
+        assert_eq!(
+            renderer.scene_at(at(649)).scroll,
+            renderer.scene_at(at(650)).scroll
+        );
+        assert_eq!(renderer.frame_at(at(649)).rgba, before);
     }
 
     #[test]

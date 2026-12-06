@@ -6,10 +6,11 @@ Rust and FFmpeg with the `libx264` encoder. Audio export also needs `ffprobe`.
 ```sh
 cargo install --path .
 arpeggio render fixtures/chorus.lrc -o chorus.mp4
+arpeggio render fixtures/chorus-syllables.lrc -o syllables.mp4
 arpeggio render song.lrc --audio song.flac -o lyrics.mp4
 ```
 
-A silent export ends two seconds after the last cue, rounded up to a 60 fps
+A silent export ends two seconds after the last timestamp, rounded up to a 60 fps
 frame boundary. With audio, the first audio track determines the duration and
 is encoded as AAC. Video duration follows the 60 fps frame grid. Arpeggio reports
 malformed lines with their source line numbers and protects existing output files.
@@ -18,6 +19,10 @@ LRC title and artist tags are written to the MP4 metadata. A positive
 `[offset:...]` brings cues forward by that many milliseconds. Lyrics at the
 same time are highlighted together. A timestamp with no text clears the
 highlight unless there are also lyrics at that time.
+
+Lyrics are left-aligned. Enhanced LRC uses inline timestamps such as
+`[00:01.40]<00:01.40>Fol<00:01.56>low`. The line comes into focus at its
+bracketed timestamp, and each syllable lights up at its inline timestamp.
 
 ## Theme
 

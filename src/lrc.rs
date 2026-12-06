@@ -1,11 +1,20 @@
 use std::{collections::BTreeMap, time::Duration};
 
-/// One event. All lyrics in the event become active together. Empty events clear the highlight.
+/// One event. All its lines come into focus together. Empty events clear the highlight.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Cue {
     /// Offset-adjusted milliseconds from the start of playback. May be negative.
     pub time_ms: i64,
     pub lines: Vec<String>,
+}
+
+/// The start of a timed span in a lyric line from an inline LRC tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Syllable {
+    /// UTF-8 byte index in the line after removing the tags.
+    pub byte_start: usize,
+    /// Milliseconds since the line's cue.
+    pub offset_ms: i64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -22,6 +31,7 @@ pub struct Timeline {
     pub offset_ms: i32,
     pub diagnostics: Vec<Diagnostic>,
     cues: Vec<Cue>,
+    syllables: BTreeMap<(usize, usize), Vec<Syllable>>,
 }
 
 impl Timeline {
@@ -79,29 +89,41 @@ impl Timeline {
                 }
                 text = suffix.trim_start();
             }
-            if times.is_empty() {
+            let Some(&start) = times.first() else {
                 if text == raw.trim() {
                     warn("expected a time tag");
                 }
                 continue;
-            }
+            };
+            let (lyric, syllables) = parse_lyric(text, start, warn);
             times.sort_unstable();
             times.dedup();
             for time in times {
                 let lines = cues.entry(time).or_default();
-                if !text.is_empty() {
-                    lines.push(text.to_owned());
+                if !lyric.trim().is_empty() {
+                    lines.push((lyric.clone(), syllables.clone()));
                 }
             }
         }
 
-        timeline.cues = cues
-            .into_iter()
-            .map(|(time, lines)| Cue {
+        for (cue_index, (time, lines)) in cues.into_iter().enumerate() {
+            let lines = lines
+                .into_iter()
+                .enumerate()
+                .map(|(line_index, (text, syllables))| {
+                    if !syllables.is_empty() {
+                        timeline
+                            .syllables
+                            .insert((cue_index, line_index), syllables);
+                    }
+                    text
+                })
+                .collect();
+            timeline.cues.push(Cue {
                 time_ms: time - i64::from(timeline.offset_ms),
                 lines,
-            })
-            .collect();
+            });
+        }
         timeline
     }
 
@@ -109,11 +131,67 @@ impl Timeline {
         &self.cues
     }
 
-    /// The standalone video's length, including two seconds after the last cue.
+    /// Returns the inline timings for one line in a cue, if supplied.
+    pub fn syllables(&self, cue_index: usize, line_index: usize) -> &[Syllable] {
+        self.syllables
+            .get(&(cue_index, line_index))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The standalone video's length, including two seconds after the last timestamp.
     pub fn silent_duration(&self) -> Option<Duration> {
-        let end_ms = (self.cues.last()?.time_ms + 2_000).max(0) as u64;
+        let last_cue = self.cues.last()?.time_ms;
+        let last_time = self
+            .syllables
+            .iter()
+            .filter_map(|(&(cue, _), spans)| {
+                spans
+                    .last()
+                    .map(|span| self.cues[cue].time_ms + span.offset_ms)
+            })
+            .fold(last_cue, i64::max);
+        let end_ms = (last_time + 2_000).max(0) as u64;
         Some(Duration::from_millis(end_ms))
     }
+}
+
+fn parse_lyric(
+    mut source: &str,
+    start: i64,
+    mut warn: impl FnMut(&'static str),
+) -> (String, Vec<Syllable>) {
+    let mut text = String::with_capacity(source.len());
+    let mut spans = Vec::new();
+    let mut previous = start;
+    while let Some((prefix, rest)) = source.split_once('<') {
+        text.push_str(prefix);
+        let end = rest.find(['<', '>']).unwrap_or(rest.len());
+        let tag = &rest[..end];
+        let timed = tag.split_once(':').is_some_and(|(minutes, _)| {
+            !minutes.is_empty() && minutes.bytes().all(|byte| byte.is_ascii_digit())
+        });
+        if timed && rest.as_bytes().get(end) == Some(&b'>') {
+            match parse_time(tag) {
+                Some(time) if time >= previous => {
+                    spans.push(Syllable {
+                        byte_start: text.len(),
+                        offset_ms: time - start,
+                    });
+                    previous = time;
+                }
+                _ => warn("invalid or out-of-order syllable time tag"),
+            }
+            source = &rest[end + 1..];
+        } else {
+            if timed {
+                warn("unclosed syllable time tag");
+            }
+            text.push('<');
+            source = rest;
+        }
+    }
+    text.push_str(source);
+    (text, spans)
 }
 
 fn parse_time(tag: &str) -> Option<i64> {
@@ -184,5 +262,33 @@ mod tests {
         assert_eq!(lrc.cues[0].time_ms, 62_550);
         assert_eq!(lrc.cues[0].lines, ["[Chorus]"]);
         assert_eq!(lrc.diagnostics.len(), 3);
+    }
+
+    #[test]
+    fn repeats_inline_timings_and_uses_the_last_timestamp_for_the_tail() {
+        let lrc = Timeline::parse(
+            "[offset:50]\n[00:01][00:03]<00:01>É<00:01.20>cho <00:61>here<00:01.10>!<00:02.75>",
+        );
+        assert_eq!(lrc.cues[0].lines, ["Écho here!"]);
+        assert_eq!(lrc.cues[1].time_ms, 2950);
+        assert_eq!(
+            lrc.syllables(1, 0),
+            [
+                Syllable {
+                    byte_start: 0,
+                    offset_ms: 0
+                },
+                Syllable {
+                    byte_start: 2,
+                    offset_ms: 200
+                },
+                Syllable {
+                    byte_start: 11,
+                    offset_ms: 1750
+                },
+            ]
+        );
+        assert_eq!(lrc.diagnostics.len(), 2);
+        assert_eq!(lrc.silent_duration(), Some(Duration::from_millis(6700)));
     }
 }
