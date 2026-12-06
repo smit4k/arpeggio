@@ -42,9 +42,9 @@ for (const file of ["arpeggio.js", "arpeggio_bg.wasm"]) {
   paths[`/canvas/pkg/${file}`] = harness(`dist/arpeggio/pkg/${file}`);
   paths[`/dom/pkg/${file}`] = new URL(`../web/pkg/${file}`, import.meta.url);
 }
-paths["/dom/pkg/InterVariable.ttf"] = new URL("../web/pkg/InterVariable.ttf", import.meta.url);
+paths["/dom/pkg/InterVariable.woff2"] = new URL("../web/pkg/InterVariable.woff2", import.meta.url);
 const mime = { html: "text/html", mjs: "text/javascript", js: "text/javascript",
-  css: "text/css", ttf: "font/ttf", wasm: "application/wasm" };
+  css: "text/css", woff2: "font/woff2", wasm: "application/wasm" };
 const assets = new Map(await Promise.all(Object.entries(paths).map(async ([path, file]) => [path, await readFile(file)])));
 const html = `<!doctype html><html lang="en"><meta charset="utf-8"><title>Arpeggio benchmark</title>
 <link rel="stylesheet" href="/base.css"><div id="view"></div><script type="module" src="/harness/adapter.mjs"></script>`;

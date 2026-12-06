@@ -68,7 +68,7 @@ const css = `
 export async function loadDomFonts(document, family, files, faces) {
   if (family === "Inter Variable") {
     if (!bundledFonts.has(document)) {
-      const font = new FontFace("Arpeggio Inter Variable", `url("${new URL("./pkg/InterVariable.ttf", import.meta.url)}")`,
+      const font = new FontFace("Arpeggio Inter Variable", `url("${new URL("./pkg/InterVariable.woff2", import.meta.url)}")`,
         { weight: "100 900" });
       const loaded = font.load().then((face) => document.fonts.add(face)).catch((error) => {
         bundledFonts.delete(document);
