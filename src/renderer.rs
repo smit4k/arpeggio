@@ -1,0 +1,367 @@
+use std::time::Duration;
+
+use cosmic_text::{
+    Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, PhysicalGlyph, Shaping, SubpixelBin,
+    SwashCache, Weight, Wrap, fontdb,
+};
+use thiserror::Error;
+
+use crate::{Theme, Timeline};
+
+#[derive(Debug, Clone, Copy)]
+pub struct Viewport {
+    pub width: u32,
+    pub height: u32,
+}
+
+pub struct Frame<'a> {
+    pub viewport: Viewport,
+    /// Row-major RGBA bytes with opaque alpha.
+    pub rgba: &'a [u8],
+    /// Index into `Timeline::cues()`, or `None` during an instrumental break.
+    pub active_cue: Option<usize>,
+}
+
+#[derive(Debug, Error)]
+pub enum RenderError {
+    #[error("viewport width and height must be in 1..=8192")]
+    Viewport,
+    #[error("invalid theme field: {0}")]
+    Theme(&'static str),
+    #[error("could not load a supplied font")]
+    InvalidFont,
+    #[error("font family {0:?} is unavailable")]
+    MissingFont(String),
+}
+
+/// Lays out lyrics once for a viewport and theme, then reuses its RGBA buffer across frames.
+pub struct Renderer {
+    viewport: Viewport,
+    pixels: Vec<[u8; 4]>,
+    fonts: FontSystem,
+    glyph_cache: SwashCache,
+    rows: Vec<Row>,
+    cues: Vec<Keyframe>,
+    colors: [Color; 3],
+    focus: f32,
+    line_height: f32,
+    scroll_duration_ms: f64,
+    last_frame: Option<Scene>,
+}
+
+struct Row {
+    cue: usize,
+    top: f32,
+    glyphs: Vec<PhysicalGlyph>,
+}
+
+struct Keyframe {
+    time_ms: i64,
+    active: bool,
+    start: f64,
+    target: f64,
+    slope: f64,
+}
+
+impl Keyframe {
+    fn motion(&self, time_ms: f64, duration_ms: f64) -> (f64, f64) {
+        let elapsed = time_ms - self.time_ms as f64;
+        if elapsed >= duration_ms {
+            return (self.target, 0.0);
+        }
+        let t = elapsed / duration_ms;
+        let distance = self.target - self.start;
+        let a = 3.0 * distance - 2.0 * self.slope;
+        let b = self.slope - 2.0 * distance;
+        (
+            self.start + t * (self.slope + t * (a + t * b)),
+            (self.slope + t * (2.0 * a + t * 3.0 * b)) / duration_ms,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Scene {
+    active_cue: Option<usize>,
+    scroll: f32,
+}
+
+impl Renderer {
+    /// Inter Variable is built in. Extra font files are loaded in memory on every platform.
+    pub fn new(
+        timeline: &Timeline,
+        viewport: Viewport,
+        theme: &Theme,
+        extra_fonts: impl IntoIterator<Item = Vec<u8>>,
+    ) -> Result<Self, RenderError> {
+        if !(1..=8192).contains(&viewport.width) || !(1..=8192).contains(&viewport.height) {
+            return Err(RenderError::Viewport);
+        }
+        for (name, value, range) in [
+            ("text_size", theme.text_size, 1.0..=256.0),
+            ("line_spacing", theme.line_spacing, 1.0..=4.0),
+            ("focus_position", theme.focus_position, 0.0..=1.0),
+        ] {
+            if !range.contains(&value) {
+                return Err(RenderError::Theme(name));
+            }
+        }
+        let colors = [
+            color(&theme.background).ok_or(RenderError::Theme("background"))?,
+            color(&theme.inactive_color).ok_or(RenderError::Theme("inactive_color"))?,
+            color(&theme.active_color).ok_or(RenderError::Theme("active_color"))?,
+        ];
+
+        let mut db = fontdb::Database::new();
+        db.load_font_data(include_bytes!("../fonts/InterVariable.ttf").to_vec());
+        for font in extra_fonts {
+            let count = db.len();
+            db.load_font_data(font);
+            if db.len() == count {
+                return Err(RenderError::InvalidFont);
+            }
+        }
+        if !db
+            .faces()
+            .any(|face| face.families.iter().any(|(name, _)| name == &theme.font))
+        {
+            return Err(RenderError::MissingFont(theme.font.clone()));
+        }
+
+        let mut fonts = FontSystem::new_with_locale_and_db("en-US".into(), db);
+        let width = viewport.width as f32;
+        let height = viewport.height as f32;
+        let size = (theme.text_size * height / 1080.0).max(1.0);
+        let line_height = size * theme.line_spacing;
+        let duration = f64::from(theme.scroll_duration_ms);
+        let mut buffer = Buffer::new_empty(Metrics::new(size, line_height));
+        buffer.set_size(Some(width * 0.8), None);
+        buffer.set_wrap(Wrap::WordOrGlyph);
+        let attrs = Attrs::new()
+            .family(Family::Name(&theme.font))
+            .weight(Weight::SEMIBOLD);
+
+        let mut rows = Vec::new();
+        let mut cues: Vec<Keyframe> = Vec::with_capacity(timeline.cues().len());
+        let mut top = 0.0;
+        for (index, cue) in timeline.cues().iter().enumerate() {
+            let group_top = top;
+            for text in &cue.lines {
+                buffer.set_text(text, &attrs, Shaping::Advanced, Some(Align::Center));
+                buffer.shape_until_scroll(&mut fonts, false);
+                let mut bottom: f32 = 0.0;
+                for line in buffer.layout_runs() {
+                    let glyphs = line
+                        .glyphs
+                        .iter()
+                        .map(|glyph| {
+                            glyph.physical((width * 0.1, line.line_y - line.line_top), 1.0)
+                        })
+                        .collect();
+                    rows.push(Row {
+                        cue: index,
+                        top: top + line.line_top,
+                        glyphs,
+                    });
+                    bottom = line.line_top + line.line_height;
+                }
+                top += bottom;
+            }
+            top = top.max(group_top + line_height);
+            let target = f64::from((group_top + top) * 0.5);
+            let (start, speed) = cues.last().map_or((target, 0.0), |prev| {
+                prev.motion(cue.time_ms as f64, duration)
+            });
+            let max_slope = 3.0 * (target - start).max(0.0);
+            // Carry momentum through rapid cues while keeping the new target free of overshoot.
+            let slope = if speed > 0.0 {
+                (speed * duration).min(max_slope)
+            } else {
+                max_slope
+            };
+            cues.push(Keyframe {
+                time_ms: cue.time_ms,
+                active: !cue.lines.is_empty(),
+                start,
+                target,
+                slope,
+            });
+            top += size * 0.24;
+        }
+
+        Ok(Self {
+            viewport,
+            pixels: vec![[0; 4]; (viewport.width * viewport.height) as usize],
+            fonts,
+            glyph_cache: SwashCache::new(),
+            rows,
+            cues,
+            colors,
+            focus: height * theme.focus_position,
+            line_height,
+            scroll_duration_ms: duration,
+            last_frame: None,
+        })
+    }
+
+    /// Returns the frame at an exact playback time, independent of previous calls.
+    pub fn frame_at(&mut self, time: Duration) -> Frame<'_> {
+        let scene = self.scene_at(time);
+        if self.last_frame != Some(scene) {
+            self.draw(scene);
+            self.last_frame = Some(scene);
+        }
+        Frame {
+            viewport: self.viewport,
+            rgba: self.pixels.as_flattened(),
+            active_cue: scene.active_cue,
+        }
+    }
+
+    fn scene_at(&self, time: Duration) -> Scene {
+        let time_ms = time.as_nanos() as f64 / 1_000_000.0;
+        let next = self
+            .cues
+            .partition_point(|cue| cue.time_ms as f64 <= time_ms);
+        if next == 0 {
+            return Scene {
+                active_cue: None,
+                scroll: self.cues.first().map_or(0.0, |cue| cue.target as f32),
+            };
+        }
+        let cue = &self.cues[next - 1];
+        Scene {
+            active_cue: cue.active.then_some(next - 1),
+            scroll: cue.motion(time_ms, self.scroll_duration_ms).0 as f32,
+        }
+    }
+
+    fn draw(&mut self, scene: Scene) {
+        let [background, inactive, active] = self.colors;
+        self.pixels.fill(background.as_rgba());
+        if self.glyph_cache.image_cache.len() > 4096 {
+            self.glyph_cache.image_cache.clear();
+        }
+
+        let offset = self.focus - scene.scroll;
+        // Leave room for glyphs that extend beyond their layout row.
+        let first = self
+            .rows
+            .partition_point(|row| row.top + 2.0 * self.line_height < -offset);
+        let last_top = self.viewport.height as f32 - offset + self.line_height;
+        let width = self.viewport.width as usize;
+        for row in self.rows[first..]
+            .iter()
+            .take_while(|row| row.top < last_top)
+        {
+            let ink = if scene.active_cue == Some(row.cue) {
+                active
+            } else {
+                inactive
+            };
+            let (y, subpixel) = SubpixelBin::new(row.top + offset);
+            for glyph in &row.glyphs {
+                let mut key = glyph.cache_key;
+                key.y_bin = subpixel;
+                self.glyph_cache
+                    .with_pixels(&mut self.fonts, key, ink, |dx, dy, src| {
+                        let x = (glyph.x + dx) as usize;
+                        let y = (y + glyph.y + dy) as usize;
+                        if x < width && y < self.viewport.height as usize && src.a() != 0 {
+                            let dst = &mut self.pixels[y * width + x];
+                            let alpha = u32::from(src.a());
+                            for (dst, src) in dst[..3].iter_mut().zip(src.as_rgba()) {
+                                *dst = ((u32::from(src) * alpha
+                                    + u32::from(*dst) * (255 - alpha)
+                                    + 127)
+                                    / 255) as u8;
+                            }
+                        }
+                    });
+            }
+        }
+    }
+}
+
+fn color(hex: &str) -> Option<Color> {
+    let hex = hex.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let [_, r, g, b] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
+    Some(Color::rgb(r, g, b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(theme: &Theme) -> Renderer {
+        let timeline = Timeline::parse(include_str!("../fixtures/chorus.lrc"));
+        Renderer::new(
+            &timeline,
+            Viewport {
+                width: 640,
+                height: 360,
+            },
+            theme,
+            [],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn backward_seek_matches_playback_and_break_clears_highlighting() {
+        let mut renderer = fixture(&Theme::default());
+        assert!(renderer.rows.iter().filter(|row| row.cue == 1).count() > 1);
+        let at = |ms| Duration::from_millis(ms);
+        for i in 0..120 {
+            renderer.frame_at(Duration::from_secs_f64(f64::from(i) / 60.0));
+        }
+        assert_eq!(renderer.frame_at(at(1999)).active_cue, Some(1));
+        let frame = renderer.frame_at(at(2133));
+        assert_eq!(frame.active_cue, Some(4));
+        let pixels = frame.rgba.to_vec();
+        assert!(
+            pixels
+                .chunks_exact(4)
+                .any(|pixel| pixel == [247, 240, 224, 255])
+        );
+        let frame = renderer.frame_at(at(2650));
+        assert_eq!(frame.active_cue, None);
+        assert!(
+            !frame
+                .rgba
+                .chunks_exact(4)
+                .any(|pixel| pixel == [247, 240, 224, 255])
+        );
+        assert_eq!(renderer.frame_at(at(2133)).rgba, pixels);
+    }
+
+    #[test]
+    fn fast_cues_preserve_momentum_and_settle_at_the_latest_target() {
+        let renderer = fixture(&Theme::default());
+        for next in 3..=5 {
+            let cue = &renderer.cues[next];
+            let duration = renderer.scroll_duration_ms;
+            let previous = renderer.cues[next - 1].motion(cue.time_ms as f64, duration);
+            let current = cue.motion(cue.time_ms as f64, duration);
+            assert!((current.0 - previous.0).abs() < 1e-9);
+            assert!((current.1 - previous.1).abs() < 1e-9);
+        }
+        let settled = renderer.scene_at(Duration::from_millis(2400));
+        assert_eq!(settled.active_cue, Some(5));
+        assert_eq!(settled.scroll, renderer.cues[5].target as f32);
+    }
+
+    #[test]
+    fn zero_duration_jumps_to_the_new_active_group() {
+        let renderer = fixture(&Theme {
+            scroll_duration_ms: 0,
+            ..Theme::default()
+        });
+        let scene = renderer.scene_at(Duration::from_millis(2050));
+        assert_eq!(scene.active_cue, Some(3));
+        assert_eq!(scene.scroll, renderer.cues[3].target as f32);
+    }
+}
