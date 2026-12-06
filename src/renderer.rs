@@ -6,7 +6,15 @@ use cosmic_text::{
 };
 use thiserror::Error;
 
-use crate::{Theme, Timeline};
+use crate::{Theme, Timeline, lrc::LYRIC_TAIL_MS};
+
+/// The scrolling lyric view or a transparent overlay containing only the active cue.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Layout {
+    #[default]
+    Scroll,
+    Stage,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Viewport {
@@ -26,7 +34,7 @@ pub struct CueBounds {
 
 pub struct Frame<'a> {
     pub viewport: Viewport,
-    /// Row-major RGBA bytes with opaque alpha.
+    /// Row-major RGBA bytes. Scroll frames are opaque and stage frames use straight alpha.
     pub rgba: &'a [u8],
     /// Index into `Timeline::cues()`, or `None` during an instrumental break.
     pub active_cue: Option<usize>,
@@ -49,6 +57,7 @@ pub enum RenderError {
 /// Lays out lyrics once for a viewport and theme, then reuses its RGBA buffer across frames.
 pub struct Renderer {
     viewport: Viewport,
+    layout: Layout,
     pixels: Vec<[u8; 4]>,
     fonts: FontSystem,
     glyph_cache: SwashCache,
@@ -74,6 +83,7 @@ struct Glyph {
 
 struct Keyframe {
     time_ms: i64,
+    end_ms: Option<i64>,
     active: bool,
     top: f32,
     bottom: f32,
@@ -85,6 +95,10 @@ struct Keyframe {
 }
 
 impl Keyframe {
+    fn active_at(&self, time_ms: f64) -> bool {
+        self.active && self.end_ms.is_none_or(|end| time_ms < end as f64)
+    }
+
     fn next_syllable(&self, elapsed: f64) -> usize {
         self.syllable_offsets
             .partition_point(|&offset| offset as f64 <= elapsed)
@@ -120,6 +134,17 @@ impl Renderer {
         viewport: Viewport,
         theme: &Theme,
         extra_fonts: impl IntoIterator<Item = Vec<u8>>,
+    ) -> Result<Self, RenderError> {
+        Self::new_with_layout(timeline, viewport, theme, extra_fonts, Layout::Scroll)
+    }
+
+    /// Lays out lyrics for the requested view without changing the input timeline.
+    pub fn new_with_layout(
+        timeline: &Timeline,
+        viewport: Viewport,
+        theme: &Theme,
+        extra_fonts: impl IntoIterator<Item = Vec<u8>>,
+        layout: Layout,
     ) -> Result<Self, RenderError> {
         if !(1..=8192).contains(&viewport.width) || !(1..=8192).contains(&viewport.height) {
             return Err(RenderError::Viewport);
@@ -160,7 +185,10 @@ impl Renderer {
         let height = viewport.height as f32;
         let size = (theme.text_size * height / 1080.0).max(1.0);
         let line_height = size * theme.line_spacing;
-        let duration = f64::from(theme.scroll_duration_ms);
+        let duration = match layout {
+            Layout::Scroll => f64::from(theme.scroll_duration_ms),
+            Layout::Stage => 0.0,
+        };
         let mut buffer = Buffer::new_empty(Metrics::new(size, line_height));
         buffer.set_size(Some(width * 0.8), None);
         buffer.set_wrap(Wrap::WordOrGlyph);
@@ -235,8 +263,13 @@ impl Renderer {
             };
             syllable_offsets.sort_unstable();
             syllable_offsets.dedup();
+            let end_ms = timeline.end_ms(index).or_else(|| {
+                (layout == Layout::Stage && index + 1 == timeline.cues().len())
+                    .then(|| timeline.last_lyric_timestamp(index) + LYRIC_TAIL_MS)
+            });
             cues.push(Keyframe {
                 time_ms: cue.time_ms,
+                end_ms,
                 active: !cue.lines.is_empty(),
                 top: group_top,
                 bottom: top,
@@ -251,6 +284,7 @@ impl Renderer {
 
         Ok(Self {
             viewport,
+            layout,
             pixels: vec![[0; 4]; (viewport.width * viewport.height) as usize],
             fonts,
             glyph_cache: SwashCache::new(),
@@ -282,30 +316,40 @@ impl Renderer {
 
     /// Visible lyric hit areas in viewport pixels. Instrumental breaks have no hit area.
     pub fn visible_cues(&self) -> impl Iterator<Item = CueBounds> + '_ {
-        let offset = self.last_frame.map(|scene| self.focus - scene.scroll);
-        let first = offset.map_or(self.cues.len(), |offset| {
-            self.cues.partition_point(|cue| cue.bottom + offset <= 0.0)
-        });
-        let offset = offset.unwrap_or_default();
-        let height = self.viewport.height as f32;
-        self.cues[first..]
-            .iter()
-            .take_while(move |cue| cue.top + offset < height)
-            .enumerate()
-            .filter(|(_, cue)| cue.width > 0.0)
-            .map(move |(index, cue)| {
+        self.last_frame.into_iter().flat_map(move |scene| {
+            let offset = self.focus - scene.scroll;
+            let height = self.viewport.height as f32;
+            let range = match self.layout {
+                Layout::Stage => scene.active_cue.map_or(0..0, |cue| cue..cue + 1),
+                Layout::Scroll => {
+                    let first = self.cues.partition_point(|cue| cue.bottom + offset <= 0.0);
+                    let last = self.cues.partition_point(|cue| cue.top + offset < height);
+                    first..last
+                }
+            };
+            range.filter_map(move |index| {
+                let cue = &self.cues[index];
                 let y = (cue.top + offset).max(0.0);
-                CueBounds {
-                    cue: first + index,
+                let clipped_height = (cue.bottom + offset).min(height) - y;
+                (cue.width > 0.0 && clipped_height > 0.0).then_some(CueBounds {
+                    cue: index,
                     x: self.viewport.width as f32 * 0.1,
                     y,
                     width: cue.width,
-                    height: (cue.bottom + offset).min(height) - y,
-                }
+                    height: clipped_height,
+                })
             })
+        })
     }
 
-    /// Returns the current time during a scroll, or the next cue or syllable timestamp.
+    /// Bounds of the most recently painted stage cue in viewport pixels.
+    pub fn stage_box(&self) -> Option<CueBounds> {
+        (self.layout == Layout::Stage)
+            .then(|| self.visible_cues().next())
+            .flatten()
+    }
+
+    /// Returns the current time during a scroll, or the next timestamp that changes the scene.
     /// Returns `None` when the frame will stay static for the rest of playback.
     pub fn next_update(&self, time: Duration) -> Option<Duration> {
         let time_ms = time.as_nanos() as f64 / 1_000_000.0;
@@ -317,9 +361,15 @@ impl Renderer {
             if cue.start != cue.target && elapsed < self.scroll_duration_ms {
                 return Some(time);
             }
-            if let Some(&offset) = cue.syllable_offsets.get(cue.next_syllable(elapsed)) {
-                let syllable_ms = cue.time_ms + offset;
-                update_ms = Some(update_ms.map_or(syllable_ms, |next| next.min(syllable_ms)));
+            if cue.active_at(time_ms) {
+                let syllable = cue
+                    .syllable_offsets
+                    .get(cue.next_syllable(elapsed))
+                    .map(|offset| cue.time_ms + offset);
+                update_ms = [update_ms, cue.end_ms, syllable]
+                    .into_iter()
+                    .flatten()
+                    .min();
             }
         }
         update_ms.map(|ms| Duration::from_millis(ms as u64))
@@ -333,18 +383,28 @@ impl Renderer {
     fn scene_at(&self, time: Duration) -> Scene {
         let time_ms = time.as_nanos() as f64 / 1_000_000.0;
         let next = self.next_cue(time_ms);
+        let blank = |scroll| Scene {
+            active_cue: None,
+            scroll,
+            highlighted_through_ms: i64::MIN,
+        };
         if next == 0 {
-            return Scene {
-                active_cue: None,
-                scroll: self.cues.first().map_or(0.0, |cue| cue.target as f32),
-                highlighted_through_ms: i64::MIN,
-            };
+            return blank(match self.layout {
+                Layout::Scroll => self.cues.first().map_or(0.0, |cue| cue.target as f32),
+                Layout::Stage => 0.0,
+            });
         }
         let cue = &self.cues[next - 1];
+        if !cue.active_at(time_ms) {
+            return blank(match self.layout {
+                Layout::Scroll => cue.motion(time_ms, self.scroll_duration_ms).0 as f32,
+                Layout::Stage => 0.0,
+            });
+        }
         let elapsed = time_ms - cue.time_ms as f64;
         let next_syllable = cue.next_syllable(elapsed);
         Scene {
-            active_cue: cue.active.then_some(next - 1),
+            active_cue: Some(next - 1),
             scroll: cue.motion(time_ms, self.scroll_duration_ms).0 as f32,
             highlighted_through_ms: cue.syllable_offsets[..next_syllable]
                 .last()
@@ -355,7 +415,12 @@ impl Renderer {
 
     fn draw(&mut self, scene: Scene) {
         let [background, inactive, active] = self.colors;
-        self.pixels.fill(background.as_rgba());
+        let stage = self.layout == Layout::Stage;
+        self.pixels
+            .fill(if stage { [0; 4] } else { background.as_rgba() });
+        if stage && scene.active_cue.is_none() {
+            return;
+        }
         if self.glyph_cache.image_cache.len() > 4096 {
             self.glyph_cache.image_cache.clear();
         }
@@ -372,6 +437,9 @@ impl Renderer {
             .take_while(|row| row.top < last_top)
         {
             let is_active = scene.active_cue == Some(row.cue);
+            if stage && !is_active {
+                continue;
+            }
             let (y, subpixel) = SubpixelBin::new(row.top + offset);
             for Glyph {
                 physical: glyph,
@@ -392,11 +460,24 @@ impl Renderer {
                         if x < width && y < self.viewport.height as usize && src.a() != 0 {
                             let dst = &mut self.pixels[y * width + x];
                             let alpha = u32::from(src.a());
-                            for (dst, src) in dst[..3].iter_mut().zip(src.as_rgba()) {
-                                *dst = ((u32::from(src) * alpha
-                                    + u32::from(*dst) * (255 - alpha)
-                                    + 127)
-                                    / 255) as u8;
+                            if stage {
+                                let ink = alpha * 255;
+                                let behind = u32::from(dst[3]) * (255 - alpha);
+                                let total = ink + behind;
+                                for (dst, src) in dst[..3].iter_mut().zip(src.as_rgba()) {
+                                    *dst = ((u32::from(src) * ink
+                                        + u32::from(*dst) * behind
+                                        + total / 2)
+                                        / total) as u8;
+                                }
+                                dst[3] = ((total + 127) / 255) as u8;
+                            } else {
+                                for (dst, src) in dst[..3].iter_mut().zip(src.as_rgba()) {
+                                    *dst = ((u32::from(src) * alpha
+                                        + u32::from(*dst) * (255 - alpha)
+                                        + 127)
+                                        / 255) as u8;
+                                }
                             }
                         }
                     });
@@ -417,6 +498,66 @@ fn color(hex: &str) -> Option<Color> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Lyric, Syllable};
+
+    #[test]
+    fn stage_pixels_and_geometry_follow_cue_ends_and_backward_seeks() {
+        let timeline = Timeline::from_lyrics(vec![
+            Lyric {
+                text: "First".into(),
+                start_ms: 100,
+                end_ms: Some(250),
+                syllables: vec![],
+            },
+            Lyric {
+                text: "Last".into(),
+                start_ms: 500,
+                end_ms: None,
+                syllables: vec![Syllable {
+                    byte_start: 4,
+                    offset_ms: 300,
+                }],
+            },
+        ])
+        .unwrap();
+        let at = Duration::from_millis;
+        let viewport = Viewport {
+            width: 640,
+            height: 360,
+        };
+        let mut renderer =
+            Renderer::new_with_layout(&timeline, viewport, &Theme::default(), [], Layout::Stage)
+                .unwrap();
+        assert!(renderer.frame_at(at(99)).rgba.iter().all(|&byte| byte == 0));
+        assert_eq!(renderer.next_update(at(100)), Some(at(250)));
+        let frame = renderer.frame_at(at(100));
+        assert_eq!(frame.active_cue, Some(0));
+        let first = frame.rgba.to_vec();
+        assert!(
+            first
+                .chunks_exact(4)
+                .any(|pixel| pixel[3] > 0 && pixel[3] < 255)
+        );
+        let first_box = renderer.stage_box().unwrap();
+        assert_eq!(renderer.visible_cues().collect::<Vec<_>>(), [first_box]);
+        for end in [250, 2_800] {
+            let frame = renderer.frame_at(at(end));
+            assert_eq!(frame.active_cue, None);
+            assert!(frame.rgba.iter().all(|&byte| byte == 0));
+            assert_eq!(renderer.stage_box(), None);
+            assert!(renderer.visible_cues().next().is_none());
+        }
+        assert_eq!(renderer.next_update(at(500)), Some(at(2_800)));
+        assert_eq!(renderer.frame_at(at(2_799)).active_cue, Some(1));
+        assert_eq!(renderer.next_update(at(2_800)), None);
+        assert_eq!(renderer.frame_at(at(100)).rgba, first);
+        assert_eq!(renderer.stage_box(), Some(first_box));
+
+        let mut scroll = Renderer::new(&timeline, viewport, &Theme::default(), []).unwrap();
+        assert_eq!(scroll.frame_at(at(250)).active_cue, None);
+        assert_eq!(scroll.frame_at(at(2_800)).active_cue, Some(1));
+        assert_eq!(scroll.stage_box(), None);
+    }
 
     fn fixture(theme: &Theme) -> Renderer {
         let timeline = Timeline::parse(include_str!("../fixtures/chorus.lrc"));

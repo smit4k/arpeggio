@@ -51,6 +51,63 @@ controls. After painting, `visibleCueBounds()` returns packed
 next timestamp during a still frame, or `undefined` when there is no further
 update. Reuse the renderer across frames and call `free()` when replacing it.
 
+## Browser component
+
+Serve `arpeggio-lyrics.js` and the generated `pkg/` directory together. Importing
+the module registers `<arpeggio-lyrics>` and exports `ArpeggioLyricsElement` and
+the asynchronous `parseLrc(text)` helper.
+
+```html
+<audio id="song" src="song.mp3" controls></audio>
+<arpeggio-lyrics id="lyrics" source="#song" style="height: 20rem"></arpeggio-lyrics>
+<script type="module">
+  import { parseLrc } from "./arpeggio-lyrics.js";
+
+  const view = document.getElementById("lyrics");
+  const response = await fetch("./song.lrc");
+  view.lyrics = (await parseLrc(await response.text())).lyrics;
+  view.theme = { active_color: "#f4f3ff", focus_position: 0.43 };
+</script>
+```
+
+Assign an array directly to use your own parser. Each line has `text`, an integer
+`startMs`, and optional `endMs` and `syllables`. Each syllable has a UTF-8 byte index
+`byteStart` in the line and an `offsetMs` from its cue start. Simultaneous lines
+form one cue and share any explicit end. A cue with only blank text clears the
+highlight. Assign `[]` to clear the song or `null` to make the view idle. Replace
+the array or theme object when changing it.
+
+Set `source` to a selector or an audio or video element. Selectors resolve in the
+element's DOM root when it connects or the property is assigned. Read the resolved
+element through `mediaElement`. To use your own clock, leave `source` unset and
+assign `currentTime` in seconds and `playing` in your playback loop. Each time
+assignment is sampled as supplied. The `source`, `layout`, `current-time`, and
+`playing` attributes set their corresponding properties. A bound media element
+supplies both clock values.
+
+Use `layout="stage"` for an overlay. Set the video's wrapper to `position: relative`
+and the lyrics element to `position: absolute; inset: 0`. Stage shows the active
+cue on a transparent canvas. A cue ends at the next cue or its explicit `endMs`,
+whichever comes first. A final stage cue without an explicit end clears two seconds
+after its last lyric timestamp. In the default `scroll` layout, visible cues follow
+the clock with the theme's scroll motion.
+
+- `theme` takes a partial [theme](#theme) object. Set it to `null` to restore the
+  defaults. Pass extra font files as `Uint8Array` values in `fonts`.
+- `host` accepts `isVisible()`, `seek(timeS)`, and `onStageLayout(box)` overrides.
+  A cue button seeks the bound media or sets the manual clock by default.
+- The read-only `renderer` exposes `activeCue`, `visibleCueBounds()`, `stageBox`,
+  and `relayout()`. Bounds use element-local CSS pixels. Cue indices identify
+  groups in chronological order. `relayout()` requests a viewport and frame update.
+- `arpeggio:lyrics-loaded` reports `{ lineCount, syncType }` with `none`, `line`,
+  or `syllable` timing. `arpeggio:line-click` reports `{ timeS }` after the seek.
+  `arpeggio:stage-layout` reports `{ box }`, with `null` when the stage clears.
+  `arpeggio:error` reports `{ phase, error }` in a microtask. All four events
+  bubble across shadow roots. `status` is `idle`, `rendering`, or `error`.
+
+Rust callers can use `Timeline::from_lyrics` and `Renderer::new_with_layout`
+for the same structured input and stage rendering.
+
 ## Theme
 
 Pass a JSON file with `--theme theme.json`. Omitted fields use the built-in

@@ -1,6 +1,10 @@
 use std::{collections::BTreeMap, time::Duration};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub(crate) const LYRIC_TAIL_MS: i64 = 2_000;
+const MAX_EXACT_MS: i64 = (1 << 53) - 1;
 
 /// One event. All its lines come into focus together. Empty events clear the highlight.
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -11,12 +15,35 @@ pub struct Cue {
 }
 
 /// The start of a timed span in a lyric line from an inline LRC tag.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Syllable {
     /// UTF-8 byte index in the line after removing the tags.
     pub byte_start: usize,
     /// Milliseconds since the line's cue.
     pub offset_ms: i64,
+}
+
+/// One structured lyric line. Lines with the same start form one cue.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Lyric {
+    pub text: String,
+    pub start_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub syllables: Vec<Syllable>,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum LyricError {
+    #[error("invalid start or end time for lyric at {0} ms")]
+    Time(i64),
+    #[error("invalid syllable timing or UTF-8 boundary for lyric at {0} ms")]
+    Syllable(i64),
+    #[error("conflicting end times for lyrics at {0} ms")]
+    ConflictingEnds(i64),
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -34,9 +61,65 @@ pub struct Timeline {
     pub diagnostics: Vec<Diagnostic>,
     cues: Vec<Cue>,
     syllables: BTreeMap<(usize, usize), Vec<Syllable>>,
+    ends: BTreeMap<usize, i64>,
 }
 
 impl Timeline {
+    /// Builds a timeline from parser-independent lines. Blank groups mark instrumental breaks.
+    pub fn from_lyrics(mut lyrics: Vec<Lyric>) -> Result<Self, LyricError> {
+        lyrics.sort_by_key(|lyric| lyric.start_ms);
+        let mut timeline = Self::default();
+        for Lyric {
+            text,
+            start_ms,
+            end_ms,
+            syllables,
+        } in lyrics
+        {
+            if !(-MAX_EXACT_MS..=MAX_EXACT_MS).contains(&start_ms)
+                || end_ms.is_some_and(|end| end <= start_ms || end > MAX_EXACT_MS)
+            {
+                return Err(LyricError::Time(start_ms));
+            }
+            if syllables.iter().any(|span| {
+                !text.is_char_boundary(span.byte_start)
+                    || !(0..=MAX_EXACT_MS).contains(&span.offset_ms)
+                    || start_ms + span.offset_ms > MAX_EXACT_MS
+            }) || syllables.windows(2).any(|pair| {
+                pair[0].byte_start > pair[1].byte_start || pair[0].offset_ms > pair[1].offset_ms
+            }) {
+                return Err(LyricError::Syllable(start_ms));
+            }
+            if timeline
+                .cues
+                .last()
+                .is_none_or(|cue| cue.time_ms != start_ms)
+            {
+                timeline.cues.push(Cue {
+                    time_ms: start_ms,
+                    lines: Vec::new(),
+                });
+            }
+            let index = timeline.cues.len() - 1;
+            if let Some(end) = end_ms
+                && timeline
+                    .ends
+                    .insert(index, end)
+                    .is_some_and(|previous| previous != end)
+            {
+                return Err(LyricError::ConflictingEnds(start_ms));
+            }
+            if !text.trim().is_empty() {
+                let lines = &mut timeline.cues[index].lines;
+                if !syllables.is_empty() {
+                    timeline.syllables.insert((index, lines.len()), syllables);
+                }
+                lines.push(text);
+            }
+        }
+        Ok(timeline)
+    }
+
     /// Parses a UTF-8 LRC file and keeps usable cues even when other tags are malformed.
     pub fn parse(source: &str) -> Self {
         let mut timeline = Self::default();
@@ -133,6 +216,19 @@ impl Timeline {
         &self.cues
     }
 
+    /// Returns an explicitly supplied cue end, if any.
+    pub fn end_ms(&self, cue: usize) -> Option<i64> {
+        self.ends.get(&cue).copied()
+    }
+
+    pub(crate) fn last_lyric_timestamp(&self, cue: usize) -> i64 {
+        let start = self.cues[cue].time_ms;
+        self.syllables
+            .range((cue, 0)..=(cue, usize::MAX))
+            .filter_map(|(_, spans)| spans.last().map(|span| start + span.offset_ms))
+            .fold(start, i64::max)
+    }
+
     /// Returns the inline timings for one line in a cue, if supplied.
     pub fn syllables(&self, cue_index: usize, line_index: usize) -> &[Syllable] {
         self.syllables
@@ -152,7 +248,7 @@ impl Timeline {
                     .map(|span| self.cues[cue].time_ms + span.offset_ms)
             })
             .fold(last_cue, i64::max);
-        let end_ms = (last_time + 2_000).max(0) as u64;
+        let end_ms = (last_time + LYRIC_TAIL_MS).max(0) as u64;
         Some(Duration::from_millis(end_ms))
     }
 }
@@ -223,6 +319,68 @@ fn parse_time(tag: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structured_lyrics_sort_groups_and_preserve_preroll_breaks_and_spans() {
+        let span = Syllable {
+            byte_start: 2,
+            offset_ms: 20,
+        };
+        let mut lead = lyric("Écho", -50, Some(250));
+        lead.syllables.push(span);
+        let timeline = Timeline::from_lyrics(vec![
+            lyric("", 400, None),
+            lead,
+            lyric("Harmony", -50, None),
+        ])
+        .unwrap();
+        assert_eq!(
+            timeline.cues(),
+            &[
+                Cue {
+                    time_ms: -50,
+                    lines: vec!["Écho".into(), "Harmony".into()]
+                },
+                Cue {
+                    time_ms: 400,
+                    lines: vec![]
+                },
+            ]
+        );
+        assert_eq!(timeline.end_ms(0), Some(250));
+        assert_eq!(timeline.syllables(0, 0), &[span]);
+    }
+
+    #[test]
+    fn structured_lyrics_reject_invalid_boundaries_and_times() {
+        let mut line = lyric("Écho", 0, None);
+        line.syllables.push(Syllable {
+            byte_start: 1,
+            offset_ms: 20,
+        });
+        assert_eq!(
+            Timeline::from_lyrics(vec![line]).unwrap_err(),
+            LyricError::Syllable(0)
+        );
+        assert_eq!(
+            Timeline::from_lyrics(vec![lyric("late", 10, Some(10))]).unwrap_err(),
+            LyricError::Time(10)
+        );
+        assert_eq!(
+            Timeline::from_lyrics(vec![lyric("A", 0, Some(10)), lyric("B", 0, Some(20))])
+                .unwrap_err(),
+            LyricError::ConflictingEnds(0)
+        );
+    }
+
+    fn lyric(text: &str, start_ms: i64, end_ms: Option<i64>) -> Lyric {
+        Lyric {
+            text: text.into(),
+            start_ms,
+            end_ms,
+            syllables: vec![],
+        }
+    }
 
     #[test]
     fn groups_repeats_and_applies_offsets_without_merging_preroll() {
