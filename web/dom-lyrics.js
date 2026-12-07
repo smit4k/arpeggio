@@ -15,6 +15,7 @@ const css = `
   }
   .dom-lyrics[data-stage] { background: transparent; }
   .dom-track { position: absolute; inset: 0; }
+  .dom-lyrics[data-scale] .dom-track { will-change: transform; }
   .dom-lyrics .dom-cue {
     position: absolute;
     display: block;
@@ -23,6 +24,7 @@ const css = `
     inline-size: max-content;
     max-inline-size: 80%;
     box-sizing: border-box;
+    contain: layout style;
     padding: 0;
     border: 0;
     background: transparent;
@@ -35,8 +37,22 @@ const css = `
   .dom-lyrics .dom-cue:disabled { opacity: 1; }
   .dom-cue[aria-current], .dom-cue[data-bright] { color: var(--dom-active); }
   .dom-lyrics button.dom-cue:not(:disabled):hover { background: #ffffff12; }
+  .dom-lyrics[data-scale] .dom-cue {
+    transform: scale(var(--dom-inactive-scale));
+    transform-origin: left center;
+  }
+  .dom-lyrics[data-scale] .dom-cue[aria-current],
+  .dom-lyrics[data-scale] .dom-cue[data-bright] { transform: scale(1); }
+  .dom-lyrics[data-animate] .dom-cue {
+    transition: transform var(--dom-focus-duration) cubic-bezier(0.3333, 0, 0.6667, 1);
+  }
   .dom-line { display: block; }
   .dom-line[data-timed] { font-variant-ligatures: no-common-ligatures; }
+  [data-float-box] { display: inline-block; }
+  .dom-lyrics[data-measuring] :is(.dom-line, .dom-run) {
+    top: auto !important;
+    transform: none !important;
+  }
   .dom-run {
     --direction: to right;
     --ink: var(--arpeggio-highlight-color, var(--dom-active));
@@ -47,19 +63,25 @@ const css = `
   .dom-run:dir(rtl) { --direction: to left; }
   .dom-run[data-fill="full"] { color: var(--ink); }
   .dom-run[data-fill="sweep"] {
-    background-image: linear-gradient(var(--direction),
-      var(--ink) var(--progress), var(--dom-inactive) var(--progress));
+    --feather: var(--arpeggio-sweep-feather, 0.5em);
+    /* The wider background lets the feather enter and leave the entire inline box. */
+    background-image: linear-gradient(var(--direction) in srgb,
+      var(--ink) calc(50% - var(--feather) / 2), var(--dom-inactive) calc(50% + var(--feather) / 2));
+    background-size: calc(200% + var(--feather)) 100%;
+    background-position-y: 0;
+    background-repeat: no-repeat;
     background-clip: text;
     color: transparent;
   }
   .dom-run[data-fill="fade"] {
     color: color-mix(in srgb, var(--ink) var(--progress), var(--dom-inactive));
   }
-  .dom-run[data-fill] {
+  .dom-run[data-lift] {
+    /* Inline fragments that cross a wrap still need relative positioning. */
     position: relative;
-    top: calc(-1em * var(--lift));
-    text-shadow: 0 0 calc(0.28em * var(--glow))
-      color-mix(in srgb, var(--ink) calc(75% * var(--glow)), transparent);
+  }
+  .dom-run[data-glow] {
+    text-shadow: 0 0 calc(0.16em * var(--glow)) color-mix(in srgb, var(--ink) calc(32% * var(--glow)), transparent);
   }
   .dom-probe { position: absolute; visibility: hidden; padding-bottom: var(--arpeggio-cue-gap, 0.24em); }
   .dom-announcement { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
@@ -100,16 +122,21 @@ export class DomLyricsView {
   #unsynced;
   #durationForDistance;
   #nodes = new Map();
+  #mounted = [];
   #measure = new Set();
   #heights;
   #offsets;
   #lineHeight = 1;
   #gap = 0;
+  #stageMargin = 0;
   #layoutKey;
   #layoutDirty = true;
   #active = -1;
+  #departures = new Map();
+  #settleDuration = 0;
   #target;
-  #tween;
+  #scrollEnd = -Infinity;
+  #scrolling = false;
   #position = 0;
   #offset = 0;
   #size = [];
@@ -117,7 +144,7 @@ export class DomLyricsView {
   #seekScroll;
   #canSeek;
 
-  constructor(document, state, { cues, unsynced, theme }, { stage, seek, fonts, durationForDistance }) {
+  constructor(document, state, { cues, unsynced, theme, inactive_scale }, { stage, seek, fonts, durationForDistance }) {
     this.#state = state;
     this.#stage = stage;
     this.#seek = seek;
@@ -135,6 +162,12 @@ export class DomLyricsView {
     root.setAttribute("aria-label", unsynced ? "Lyrics" : "Seek by lyric");
     root.tabIndex = -1;
     if (stage) root.dataset.stage = "";
+    if (!stage && !unsynced) {
+      root.dataset.scale = "";
+      this.#settleDuration = this.#duration(1);
+      root.style.setProperty("--dom-inactive-scale", inactive_scale);
+      root.style.setProperty("--dom-focus-duration", `${state.focusDuration(this.#settleDuration)}ms`);
+    }
     root.innerHTML = `<style>${css}</style><div class="dom-track" part="track"></div>
       <div class="dom-probe" aria-hidden="true">M</div>
       <div class="dom-announcement" role="status" aria-live="polite" aria-atomic="true"></div>`;
@@ -185,7 +218,7 @@ export class DomLyricsView {
     this.#state.free();
   }
 
-  get scrolling() { return this.#tween !== undefined; }
+  get scrolling() { return this.#scrolling || this.#departures.size > 0; }
   get hasFocus() { return this.#root.contains(this.#root.getRootNode().activeElement); }
   get info() {
     const cues = this.#cues.filter((cue) => !cue.credits);
@@ -214,6 +247,7 @@ export class DomLyricsView {
       const style = this.#root.ownerDocument.defaultView.getComputedStyle(this.#probe);
       this.#gap = parseFloat(style.paddingBottom) || 0;
       this.#lineHeight = Math.max(1, this.#probe.offsetHeight - this.#gap);
+      if (this.#stage) this.#stageMargin = parseFloat(style.fontSize) * (this.#theme.syllable_lift_px / 72 + 0.16);
       this.#heights.fill(0);
       this.#measure = new Set(this.#nodes.keys());
       this.#indexHeights();
@@ -229,16 +263,18 @@ export class DomLyricsView {
     if (this.#seekScroll !== scroll) this.#seekScroll = undefined;
     if (!jump && this.#seekScroll !== undefined && !this.#unsynced && !this.#stage) target = this.#target;
     if (target !== this.#target || jump || !animate) {
-      const previous = this.#positionAt(now);
+      const previous = this.#scrolling ? this.#state.scrollPositionAt(now) : this.#target ?? 0;
       const distance = Math.round(Math.abs(target - previous));
-      const duration = this.#stage || this.#unsynced ? 0 : this.#durationForDistance?.(distance)
-        ?? this.#theme.scroll_duration_ms + this.#theme.scroll_duration_per_line_ms * distance;
-      this.#tween = animate && !jump && duration > 0 && this.#target !== undefined && previous !== target
-        ? { from: previous, start: now, end: now + duration }
-        : undefined;
+      const duration = animate && !jump && !this.#stage && !this.#unsynced
+        && (this.#scrolling || previous !== target) ? this.#duration(distance) : 0;
+      if (target !== this.#target || this.#scrolling) this.#state.setScrollTarget(now, target, duration);
+      this.#scrollEnd = now + duration;
       this.#target = target;
     }
-    this.#position = this.#positionAt(now);
+    this.#scrolling = now < this.#scrollEnd;
+    this.#position = this.#scrolling ? this.#state.scrollPositionAt(now) : target;
+    const animateFocus = animate && !jump && !this.#stage && !this.#unsynced;
+    this.#root.toggleAttribute("data-animate", animateFocus);
 
     let windowChanged = false;
     let layoutMeasured = false;
@@ -256,18 +292,26 @@ export class DomLyricsView {
         range = measured;
       }
     }
-    const offset = focus - this.#center(this.#position);
+    let offset = focus - this.#center(this.#position);
+    if (this.#stage && active >= 0) {
+      const space = height - this.#height(active);
+      const margin = Math.max(0, Math.min(this.#stageMargin, space / 2));
+      if (space >= 0) {
+        const top = this.#offsets[active];
+        offset = Math.max(margin, Math.min(space - margin, offset + top)) - top;
+      }
+    }
     const moved = offset !== this.#offset;
     if (moved) {
       this.#track.style.transform = `translateY(${offset}px)`;
       this.#offset = offset;
     }
     if (moved || windowChanged || layoutMeasured || relayout || this.#canSeek !== canSeek) this.#updateControls(canSeek, height);
-    this.#highlight(active, state, windowChanged);
+    this.#highlight(active, state, windowChanged, reduceMotion, animateFocus ? now : undefined);
 
     return {
       active: active >= 0 && !this.#cues[active].credits ? active : null,
-      next: this.#tween ? timeMs : next,
+      next: this.scrolling ? timeMs : next,
       box: this.#stage && active >= 0 ? this.#boundsFor(active) : null,
     };
   }
@@ -295,15 +339,9 @@ export class DomLyricsView {
     return w > 0 && h > 0 ? { x: x * scaleX, y: y * scaleY, width: w * scaleX, height: h * scaleY } : null;
   }
 
-  #positionAt(now) {
-    if (!this.#tween) return this.#target ?? 0;
-    const { from, start, end } = this.#tween;
-    if (now >= end) {
-      this.#tween = undefined;
-      return this.#target;
-    }
-    const t = (now - start) / (end - start);
-    return from + (this.#target - from) * (1 - (1 - t) ** 3);
+  #duration(distance) {
+    return this.#durationForDistance?.(distance)
+      ?? this.#theme.scroll_duration_ms + this.#theme.scroll_duration_per_line_ms * distance;
   }
 
   #height(index) {
@@ -318,9 +356,9 @@ export class DomLyricsView {
 
   #center(position) {
     if (!this.#cues.length) return 0;
-    const i = Math.floor(position);
+    const i = Math.max(0, Math.min(Math.floor(position), this.#cues.length - 2));
     const center = this.#offsets[i] + this.#height(i) / 2;
-    if (position === i) return center;
+    if (position === i || this.#cues.length === 1) return center;
     const after = this.#offsets[i + 1] + this.#height(i + 1) / 2;
     return center + (after - center) * (position - i);
   }
@@ -342,15 +380,19 @@ export class DomLyricsView {
   }
 
   #mount(start, end) {
+    if (start === this.#mounted[0] && end === this.#mounted[1]) return false;
+    this.#mounted = [start, end];
     let changed = false;
     const document = this.#root.ownerDocument;
-    for (const [index, { element }] of this.#nodes) {
+    for (const [index, { element, spans }] of this.#nodes) {
       if (index >= start && index < end) continue;
       this.#releaseFocus(element);
       this.#observer.unobserve(element);
+      for (const run of spans) run?.float?.cancel();
       element.remove();
       this.#nodes.delete(index);
       this.#measure.delete(index);
+      this.#departures.delete(index);
       changed = true;
     }
     let before = null;
@@ -374,12 +416,15 @@ export class DomLyricsView {
       }
       if (this.#unsynced) element.dataset.bright = "";
       const spans = [];
+      const liftLines = [];
       for (const runs of cue.runs) {
         const line = document.createElement("span");
         line.className = "dom-line";
         line.dir = "auto";
         line.setAttribute("part", "line");
         if (runs.length > 1) line.dataset.timed = "";
+        const liftRuns = [];
+        let word;
         for (const run of runs) {
           if (run.text && (run.highlight_ms || run.lift_ms || run.offset_ms !== null)) {
             const span = document.createElement("span");
@@ -387,17 +432,33 @@ export class DomLyricsView {
             span.dir = "auto";
             span.setAttribute("part", "syllable");
             span.textContent = run.text;
-            line.append(span);
-            spans.push({ span, fade: run.whole_span });
+            const entry = { span, fade: run.whole_span };
+            // Keep contiguous syllables in a word together when promoting them to transform boxes.
+            if (word && /^\S+\s*$/u.test(run.text)) {
+              if (!word.group) {
+                word.group = document.createElement("span");
+                word.first.replaceWith(word.group);
+                word.group.append(word.first);
+              }
+              word.group.append(span);
+            } else {
+              line.append(span);
+              word = /^\S+$/u.test(run.text) ? { first: span } : undefined;
+            }
+            if (/\s$/u.test(run.text)) word = undefined;
+            if (run.lift_ms > 0) liftRuns.push(entry);
+            spans.push(entry);
           } else {
-            line.append(run.text);
+            if (run.text) line.append(run.text);
             spans.push(null);
+            if (run.text) word = undefined;
           }
         }
+        if (liftRuns.length) liftLines.push({ line, runs: liftRuns });
         element.append(line);
       }
       this.#track.insertBefore(element, before);
-      this.#nodes.set(index, { element, spans, seekable });
+      this.#nodes.set(index, { element, spans, liftLines, seekable });
       this.#observer.observe(element, { box: "border-box" });
       this.#measure.add(index);
       before = element;
@@ -409,13 +470,120 @@ export class DomLyricsView {
   #measureCues() {
     if (!this.#measure.size) return false;
     const view = this.#root.ownerDocument.defaultView;
+    this.#measureLiftBoxes();
     for (const index of this.#measure) {
-      this.#heights[index] = parseFloat(view.getComputedStyle(this.#nodes.get(index).element).height);
+      const { element } = this.#nodes.get(index);
+      this.#heights[index] = parseFloat(view.getComputedStyle(element).height);
+      if (!this.#stage && !this.#unsynced) {
+        const { textAlign, direction } = view.getComputedStyle(element.firstElementChild);
+        element.style.transformOrigin = textAlign === "center" ? "center" : direction === "rtl" ? "right center" : "";
+      }
     }
     this.#measure.clear();
     this.#indexHeights();
     for (const [index, { element }] of this.#nodes) element.style.top = `${this.#offsets[index]}px`;
     return true;
+  }
+
+  #measureLiftBoxes() {
+    const lines = [...this.#measure].flatMap((index) => this.#nodes.get(index).liftLines);
+    if (!lines.length) return;
+    const { ownerDocument } = this.#root;
+    const range = ownerDocument.createRange();
+    const ink = (node) => {
+      const start = node.length - node.data.trimStart().length;
+      const end = node.data.trimEnd().length;
+      if (start >= end) return [];
+      range.setStart(node, start);
+      range.setEnd(node, end);
+      return range.getClientRects();
+    };
+    const inkRects = (line) => {
+      const text = ownerDocument.createTreeWalker(line, ownerDocument.defaultView.NodeFilter.SHOW_TEXT);
+      const rects = [line.getBoundingClientRect().height];
+      while (text.nextNode()) {
+        for (const { x, y, width, height } of ink(text.currentNode)) rects.push(x, y, width, height);
+      }
+      return rects;
+    };
+    this.#root.dataset.measuring = "";
+    const candidates = lines.map(({ line, runs }) => {
+      if (line.childNodes.length === 1 && line.firstChild === runs[0].span) {
+        return { line, runs, wholeLine: true };
+      }
+      for (const run of runs) run.span.removeAttribute("data-float-box");
+      for (const group of line.children) {
+        group.removeAttribute("data-float-box");
+        group.style.removeProperty("margin-inline-end");
+      }
+      return { line, runs };
+    });
+    for (const candidate of candidates) {
+      if (candidate.wholeLine) continue;
+      const { line, runs } = candidate;
+      candidate.before = inkRects(line);
+      candidate.boxes = runs.filter(({ span }) => ink(span.firstChild).length === 1);
+    }
+    for (const { line, boxes = [] } of candidates) {
+      for (const { span } of boxes) {
+        span.dataset.floatBox = "";
+        if (span.parentElement !== line) span.parentElement.dataset.floatBox = "";
+      }
+    }
+    for (const { line, runs, wholeLine, before, boxes = [] } of candidates) {
+      let targetRuns = boxes;
+      if (!wholeLine && boxes.length) {
+        const preservesLayout = () => {
+          const after = inkRects(line);
+          return before.length === after.length && before.every((value, i) => Math.abs(value - after[i]) <= 0.05);
+        };
+        if (!preservesLayout()) {
+          for (const { span } of boxes) {
+            if (span.parentElement !== line) span.parentElement.removeAttribute("data-float-box");
+          }
+          if (!preservesLayout()) {
+            for (const { span } of boxes) span.removeAttribute("data-float-box");
+            targetRuns = [];
+            // A word at a wrap boundary can fail the layout check without affecting the rest of the line.
+            for (const group of line.children) {
+              const word = boxes.filter(({ span }) => span === group || span.parentElement === group);
+              if (!word.length) continue;
+              group.dataset.floatBox = "";
+              for (const { span } of word) span.dataset.floatBox = "";
+              let fits = preservesLayout();
+              if (!fits) {
+                // A trailing space can hang outside an inline line box, but an atomic box counts it.
+                const tail = (group.lastElementChild ?? group).lastChild;
+                const end = tail.data.trimEnd().length;
+                if (end < tail.length) {
+                  range.setStart(tail, end);
+                  range.setEnd(tail, tail.length);
+                  group.style.marginInlineEnd = `-${range.getBoundingClientRect().width}px`;
+                  fits = preservesLayout();
+                }
+              }
+              if (fits) {
+                targetRuns.push(...word);
+              } else {
+                group.removeAttribute("data-float-box");
+                group.style.removeProperty("margin-inline-end");
+                for (const { span } of word) span.removeAttribute("data-float-box");
+              }
+            }
+          }
+        }
+      }
+      for (const run of runs) {
+        const target = wholeLine ? line : targetRuns.includes(run) ? run.span : undefined;
+        if (target === run.floatTarget) continue;
+        run.float?.cancel();
+        run.float = undefined;
+        run.floatTarget = target;
+        run.span.style.top = "";
+        run.appliedLift = undefined;
+      }
+    }
+    delete this.#root.dataset.measuring;
   }
 
   #releaseFocus(element) {
@@ -429,20 +597,25 @@ export class DomLyricsView {
       const visible = y < height && y + this.#height(index) > 0;
       if (!visible || (seekable && !canSeek)) this.#releaseFocus(element);
       element.toggleAttribute("inert", !visible);
-      if (seekable) element.disabled = !canSeek;
+      if (seekable && element.disabled === canSeek) element.disabled = !canSeek;
     }
   }
 
-  #highlight(active, state, windowChanged) {
+  #highlight(active, state, windowChanged, reduceMotion, now) {
     if (active !== this.#active || windowChanged) {
-      const previous = this.#nodes.get(this.#active);
+      const previous = active !== this.#active ? this.#nodes.get(this.#active) : undefined;
       previous?.element.removeAttribute("aria-current");
       previous?.element.removeAttribute("data-bright");
       previous?.element.setAttribute("part", "cue");
-      for (const run of previous?.spans ?? []) {
-        if (!run) continue;
-        delete run.span.dataset.fill;
-        run.value = undefined;
+      if (previous) {
+        const runs = [];
+        for (const run of previous.spans) {
+          if (!run) continue;
+          delete run.span.dataset.fill;
+          run.highlight = undefined;
+          if (run.lift || run.glow) runs.push(run);
+        }
+        if (runs.length) this.#departures.set(this.#active, { began: now, runs });
       }
       const node = this.#nodes.get(active);
       if (node) {
@@ -457,20 +630,60 @@ export class DomLyricsView {
         this.#active = active;
       }
     }
+    for (const [index, { began, runs }] of this.#departures) {
+      const remaining = now === undefined || began === undefined || index === active
+        ? 0 : this.#state.motionRemaining(now - began, this.#settleDuration);
+      for (const run of runs) {
+        this.#applyEffects(run, run.lift * remaining, Math.round(run.glow * remaining));
+      }
+      if (remaining === 0) this.#departures.delete(index);
+    }
     const node = this.#nodes.get(active);
     if (!node || this.#cues[active].credits) return;
     for (const [i, run] of node.spans.entries()) {
       if (!run) continue;
       const highlight = Math.round(state[4 + i * 3] * 1_000);
-      const lift = Math.round(state[5 + i * 3] * this.#theme.syllable_lift_px / 72 * 1_000);
+      const lift = reduceMotion ? 0 : state[5 + i * 3];
       const glow = Math.round(state[6 + i * 3] * 1_000);
-      const value = `${highlight},${lift},${glow}`;
-      if (value === run.value) continue;
-      run.value = value;
-      run.span.dataset.fill = highlight === 1_000 ? "full" : run.fade ? "fade" : "sweep";
-      run.span.style.setProperty("--progress", `${highlight / 10}%`);
-      run.span.style.setProperty("--lift", lift / 1_000);
-      run.span.style.setProperty("--glow", glow / 1_000);
+      if (highlight !== run.highlight) {
+        run.highlight = highlight;
+        const fill = highlight === 1_000 ? "full" : highlight === 0 ? "empty" : run.fade ? "fade" : "sweep";
+        if (fill !== run.span.dataset.fill) run.span.dataset.fill = fill;
+        if (fill === "fade") run.span.style.setProperty("--progress", `${highlight / 10}%`);
+        if (fill === "sweep") {
+          run.rtl ??= run.span.matches(":dir(rtl)");
+          run.span.style.backgroundPositionX = `${(run.rtl ? highlight : 1_000 - highlight) / 10}%`;
+        }
+      }
+      run.lift = lift;
+      run.glow = glow;
+      this.#applyEffects(run, lift, glow);
+    }
+  }
+
+  #applyEffects(run, lift, glow) {
+    if (lift !== run.appliedLift) {
+      if (Boolean(lift) !== Boolean(run.appliedLift)) run.span.toggleAttribute("data-lift", Boolean(lift));
+      run.appliedLift = lift;
+      const distance = this.#theme.syllable_lift_px / 72;
+      if (run.floatTarget) {
+        if (!run.float) {
+          // The tiny horizontal shear keeps fractional translations from snapping to whole pixels.
+          run.float = run.floatTarget.animate([
+            { transform: "translate3d(0, 0, 0) skewX(0.001deg)" },
+            { transform: `translate3d(0, ${-distance}em, 0) skewX(0.001deg)` },
+          ], { duration: 1, fill: "both", composite: "add" });
+          run.float.pause();
+        }
+        run.float.currentTime = lift;
+      } else {
+        run.span.style.top = lift ? `${-lift * distance}em` : "";
+      }
+    }
+    if (glow !== run.appliedGlow) {
+      run.appliedGlow = glow;
+      run.span.toggleAttribute("data-glow", glow > 0);
+      if (glow > 0) run.span.style.setProperty("--glow", glow / 1_000);
     }
   }
 }

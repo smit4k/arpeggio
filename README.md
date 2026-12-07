@@ -142,12 +142,17 @@ text, or `Timeline::from_lyrics` for structured input. Use
 
 ### DOM backend preview
 
+After building the web bundle, serve the repository root and open
+[`web/demo.html`](web/demo.html) to play or scrub the syllable-timed fixture.
+
 Set `backend="dom"` or `view.backend = "dom"` to render browser text. The default
 backend is `canvas`. Both backends accept the same lyrics, clocks, layouts, events,
 and renderer geometry API. The DOM view measures its own line wraps and mounts
-only cues near the viewport. It jumps to seek destinations and scrolls between
-cues during playback. Reduced motion makes cue changes immediate, steps through
-untimed lines when passive scrolling is enabled, and disables syllable lift.
+only cues near the viewport. It jumps to seek destinations and uses the same
+Rust scroll spring and lyric timing as canvas and CLI exports. During timed
+scrolling, nearby cues scale to 97% around the full-size active cue. Reduced
+motion makes cue changes immediate, steps through untimed lines when passive
+scrolling is enabled, and disables syllable lift.
 Held-word glow applies to whole text runs. Distance-based scroll duration uses
 the distance to the target cue.
 
@@ -155,8 +160,9 @@ The DOM backend supports CSS and browser fonts, including supplied font files
 and the bundled Inter font. In addition to the [CSS theme](#css-theme), it exposes
 `--arpeggio-font-family`, `--arpeggio-font-size`, `--arpeggio-font-weight`,
 `--arpeggio-line-spacing`, `--arpeggio-cue-gap`, and
-`--arpeggio-highlight-color`. The last property sets the ink used for timed
-syllables. The shadow parts are `viewport`, `track`, `cue`, `active-cue`,
+`--arpeggio-highlight-color`. Timed syllables use the highlight color as their
+ink and `--arpeggio-sweep-feather` as the soft edge width, which defaults to
+`0.5em`. The shadow parts are `viewport`, `track`, `cue`, `active-cue`,
 `line`, and `syllable`.
 
 ```css

@@ -455,7 +455,9 @@ export class ArpeggioLyricsElement extends HTMLElement {
         throw new TypeError("theme must be a settings object or null");
       }
       if (!Array.isArray(fonts)) throw new TypeError("fonts must be an array of Uint8Array values");
-      const effectiveTheme = reduceMotion ? { ...theme, syllable_lift_px: 0 } : theme;
+      const effectiveTheme = reduceMotion ? {
+        ...theme, syllable_lift_px: 0, scroll_duration_ms: 0, scroll_duration_per_line_ms: 0,
+      } : theme;
       let themeJson = effectiveTheme === null ? undefined : JSON.stringify(effectiveTheme);
       const { scrollFormula, ...cssDefaults } = cssTheme;
       let durationForDistance;

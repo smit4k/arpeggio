@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>After the Signal · Arpeggio</title>
+<style>
+  :root {
+    font-family: ui-monospace, "SFMono-Regular", Consolas, monospace;
+    color: #222a22;
+    background: #f3efe4;
+  }
+  body { margin: 0; }
+  main { max-width: 60rem; margin: auto; padding: clamp(1.25rem, 6vw, 4rem); }
+  header p {
+    margin: 0;
+    color: #3e624c;
+    font-size: .8rem;
+    letter-spacing: .13em;
+    text-transform: uppercase;
+  }
+  h1 {
+    margin: .25em 0 .4em;
+    font: 500 clamp(2.8rem, 9vw, 6rem)/.96 Georgia, serif;
+    letter-spacing: -.06em;
+  }
+  .player { overflow: hidden; border-radius: 1rem; background: #171e18; color: #f7edcf; }
+  arpeggio-lyrics {
+    height: clamp(17rem, 52svh, 29rem);
+    --arpeggio-font-size: clamp(1.5rem, 5vw, 3.1rem);
+    --arpeggio-font-weight: 650;
+  }
+  .transport {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: clamp(.6rem, 3vw, 1.5rem);
+    padding: .85rem clamp(.85rem, 3vw, 1.5rem);
+    background: #202b22;
+    border-top: 1px solid #3a493b;
+  }
+  button {
+    min-width: 5.5rem;
+    min-height: 2.75rem;
+    border: 0;
+    border-radius: .4rem;
+    padding: .5rem .8rem;
+    font: inherit;
+    font-weight: 700;
+    color: #182219;
+    background: #d2edab;
+    cursor: pointer;
+  }
+  button:disabled { opacity: .6; cursor: default; }
+  input { width: 100%; margin: 0; accent-color: #d2edab; cursor: pointer; }
+  output { font-size: .85rem; font-variant-numeric: tabular-nums; }
+  :focus-visible { outline: 2px solid #d2edab; outline-offset: 4px; }
+  #hint { color: #455348; font-size: .8rem; line-height: 1.55; }
+</style>
+<main>
+  <header>
+    <p>Arpeggio · Lyric demo</p>
+    <h1>After the Signal</h1>
+  </header>
+  <section class="player" aria-label="Lyric player">
+    <arpeggio-lyrics id="lyrics" backend="dom"></arpeggio-lyrics>
+    <div class="transport">
+      <button id="toggle" type="button" disabled>Play</button>
+      <input id="position" type="range" min="0" max="0" step="0.01" aria-label="Playback position" disabled>
+      <output id="time" for="position" aria-live="off">0:00.0</output>
+    </div>
+  </section>
+  <p id="hint" role="status">Loading lyrics…</p>
+</main>
+<script type="module">
+  import { parseLrc } from "./arpeggio-lyrics.js";
+
+  const view = document.querySelector("#lyrics");
+  const toggle = document.querySelector("#toggle");
+  const position = document.querySelector("#position");
+  const time = document.querySelector("#time");
+  const hint = document.querySelector("#hint");
+  let duration = 0;
+  let frame = 0;
+  let origin = 0;
+
+  function display(seconds) {
+    const tenths = Math.floor(seconds * 10);
+    const minutes = Math.floor(tenths / 600);
+    const remainder = (tenths % 600 / 10).toFixed(1).padStart(4, "0");
+    const label = `${minutes}:${remainder}`;
+    position.value = seconds;
+    if (time.value !== label) {
+      time.value = label;
+      position.setAttribute("aria-valuetext", label);
+    }
+  }
+
+  function seek(seconds) {
+    view.currentTime = seconds;
+    display(seconds);
+    origin = performance.now() - seconds * 1_000;
+  }
+
+  function pause() {
+    view.playing = false;
+    cancelAnimationFrame(frame);
+    toggle.textContent = "Play";
+  }
+
+  function tick(now) {
+    const seconds = Math.min(duration, Math.max(0, (now - origin) / 1_000));
+    view.currentTime = seconds;
+    display(seconds);
+    if (seconds < duration) frame = requestAnimationFrame(tick);
+    else pause();
+  }
+
+  toggle.addEventListener("click", () => {
+    if (view.playing) {
+      pause();
+      return;
+    }
+    seek(view.currentTime >= duration ? 0 : view.currentTime);
+    view.playing = true;
+    toggle.textContent = "Pause";
+    frame = requestAnimationFrame(tick);
+  });
+  position.addEventListener("input", () => {
+    pause();
+    seek(position.valueAsNumber);
+  });
+  view.addEventListener("arpeggio:line-click", ({ detail }) => seek(detail.timeS));
+  view.addEventListener("arpeggio:error", ({ detail }) => {
+    pause();
+    hint.textContent = detail.error;
+    toggle.disabled = position.disabled = true;
+  });
+  view.addEventListener("arpeggio:lyrics-loaded", () => {
+    toggle.disabled = position.disabled = false;
+    hint.textContent = "Silent playback. Click a lyric to jump to it.";
+  });
+
+  try {
+    const response = await fetch("../fixtures/chorus-syllables.lrc");
+    if (!response.ok) throw new Error("Could not load the demo lyrics.");
+    const { lyrics } = await parseLrc(await response.text());
+    duration = Math.max(...lyrics.map(line => line.endMs ?? line.startMs)) / 1_000 + .6;
+    position.max = duration;
+    view.theme = {
+      background: "#171e18",
+      active_color: "#f7edcf",
+      inactive_color: "#94a88e",
+      syllable_lift_px: 7.2,
+      long_word_threshold_ms: 400,
+      focus_position: .39,
+    };
+    seek(lyrics[0].startMs / 1_000 + .11);
+    view.lyrics = lyrics;
+  } catch (error) {
+    hint.textContent = error.message;
+  }
+</script>
+</html>

@@ -2,6 +2,74 @@ use std::ops::Range;
 
 use crate::{Cue, Layout, Theme, Timeline, lrc::LYRIC_TAIL_MS};
 
+pub(crate) const INACTIVE_SCALE: f32 = 0.97;
+
+#[derive(Default)]
+pub(crate) struct Spring {
+    start: f64,
+    pub target: f64,
+    duration_ms: f64,
+    start_ms: f64,
+    velocity: f64,
+}
+
+impl Spring {
+    pub fn new(
+        start_ms: f64,
+        duration_ms: f64,
+        target: f64,
+        (start, velocity): (f64, f64),
+    ) -> Self {
+        Self {
+            start,
+            target,
+            duration_ms,
+            start_ms,
+            velocity,
+        }
+    }
+
+    pub fn moving(&self, now: f64) -> bool {
+        self.duration_ms > 0.0
+            && now - self.start_ms < self.duration_ms
+            && (self.start != self.target || self.velocity != 0.0)
+    }
+
+    pub fn sample(&self, now: f64) -> (f64, f64) {
+        if !self.moving(now) {
+            return (self.target, 0.0);
+        }
+        let t = ((now - self.start_ms) / self.duration_ms).max(0.0);
+        // The spring overshoots by less than half a percent from rest. Taper the tail to settle on time.
+        let delta = self.start - self.target;
+        let damping = 7.0;
+        let frequency = 4.0;
+        let (sin, cos) = (frequency * t).sin_cos();
+        let slope = (self.velocity * self.duration_ms + damping * delta) / frequency;
+        let offset = delta * cos + slope * sin;
+        let velocity = frequency * (slope * cos - delta * sin) - damping * offset;
+        let decay = (-damping * t).exp();
+        let tail = ((t - 0.75) * 4.0).max(0.0);
+        let weight = 1.0 - tail * tail * (3.0 - 2.0 * tail);
+        let weight_slope = -24.0 * tail * (1.0 - tail);
+        (
+            self.target + weight * decay * offset,
+            decay * (weight * velocity + weight_slope * offset) / self.duration_ms,
+        )
+    }
+}
+
+pub(crate) fn motion_remaining(elapsed_ms: f64, duration_ms: f64) -> f32 {
+    if duration_ms == 0.0 {
+        return 0.0;
+    }
+    1.0 - crate::Easing::EaseInOut.sample((elapsed_ms / duration_ms).clamp(0.0, 1.0) as f32)
+}
+
+pub(crate) fn focus_duration(duration_ms: f64) -> f64 {
+    duration_ms.min(160.0)
+}
+
 pub(crate) struct Playback {
     pub cues: Vec<CueTiming>,
     pub credits: Option<usize>,
@@ -267,9 +335,50 @@ pub(crate) fn progress(elapsed_ms: f64, offset_ms: i64, duration_ms: i64) -> f32
     ((elapsed_ms - offset_ms.max(0) as f64) / duration_ms as f64).clamp(0.0, 1.0) as f32
 }
 
+pub(crate) fn sweep_progress(elapsed: f64, offset_ms: i64, lead_ms: i64, duration_ms: i64) -> f32 {
+    progress(elapsed + lead_ms as f64, offset_ms, duration_ms)
+}
+
+pub(crate) fn lift_progress(
+    elapsed: f64,
+    offset_ms: i64,
+    duration_ms: i64,
+    easing: crate::Easing,
+) -> f32 {
+    if duration_ms > 0 {
+        easing.sample(progress(elapsed, offset_ms, duration_ms))
+    } else {
+        0.0
+    }
+}
+
+pub(crate) fn glow_progress(elapsed: f64, offset_ms: i64, duration_ms: i64) -> f32 {
+    if duration_ms > 0 && elapsed >= offset_ms.max(0) as f64 {
+        1.0 - progress(elapsed, offset_ms, duration_ms)
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retargeting_preserves_spring_position_and_velocity() {
+        let spring = Spring::new(100.0, 250.0, 1.0, (0.0, 0.0));
+        let sample = spring.sample(135.0);
+        assert!(sample.0 > 0.0 && sample.0 < 1.0 && sample.1 > 0.0);
+        let retargeted = Spring::new(135.0, 250.0, 2.0, sample);
+        let at_handoff = retargeted.sample(135.0);
+        assert!((at_handoff.0 - sample.0).abs() < 1e-12);
+        assert!((at_handoff.1 - sample.1).abs() < 1e-12);
+        assert_eq!(retargeted.sample(385.0), (2.0, 0.0));
+        assert_eq!(
+            Spring::new(135.0, 0.0, 2.0, sample).sample(135.0),
+            (2.0, 0.0)
+        );
+    }
 
     #[test]
     fn absolute_time_replays_grouped_unicode_cues_and_stage_expiry() {

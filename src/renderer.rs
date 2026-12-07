@@ -1,15 +1,18 @@
 use std::time::Duration;
 
 use cosmic_text::{
-    Align, Attrs, Buffer, Color, Family, FeatureTag, FontFeatures, FontSystem, LineIter, Metrics,
-    PhysicalGlyph, Shaping, SubpixelBin, SwashCache, SwashContent, SwashImage, Weight, Wrap,
-    fontdb,
+    Align, Attrs, Buffer, Color, Family, FeatureTag, FontFeatures, FontSystem, LayoutGlyph,
+    LineIter, Metrics, PhysicalGlyph, Shaping, SubpixelBin, SwashCache, SwashContent, SwashImage,
+    Weight, Wrap, fontdb,
 };
 use thiserror::Error;
 
 use crate::{
     Easing, Theme, Timeline,
-    playback::{Playback, progress},
+    playback::{
+        INACTIVE_SCALE, Playback, Spring, focus_duration, glow_progress, lift_progress,
+        motion_remaining, sweep_progress,
+    },
     theme::rgba,
 };
 
@@ -85,10 +88,12 @@ pub struct Renderer {
 struct Row {
     cue: usize,
     top: f32,
+    baseline: f32,
     glyphs: Vec<Glyph>,
 }
 
 struct Glyph {
+    layout: LayoutGlyph,
     physical: PhysicalGlyph,
     offset_ms: i64,
     lift_duration_ms: i64,
@@ -113,58 +118,13 @@ struct Keyframe {
     bottom: f32,
     width: f32,
     target: f64,
+    rtl: bool,
 }
 
 struct ScrollMotion {
     time_ms: i64,
-    duration_ms: f64,
-    start: f64,
-    target: f64,
     target_cue: usize,
-    slope: f64,
-}
-
-impl ScrollMotion {
-    fn new(
-        time_ms: i64,
-        duration_ms: f64,
-        target_cue: usize,
-        target: f64,
-        start: f64,
-        speed: f64,
-    ) -> Self {
-        let max_slope = 3.0 * (target - start).max(0.0);
-        // Carry momentum through rapid cues without overshooting the new target.
-        let slope = if speed > 0.0 {
-            (speed * duration_ms).min(max_slope)
-        } else {
-            max_slope
-        };
-        Self {
-            time_ms,
-            duration_ms,
-            start,
-            target,
-            target_cue,
-            slope,
-        }
-    }
-
-    fn motion(&self, time_ms: f64) -> (f64, f64) {
-        let duration_ms = self.duration_ms;
-        let elapsed = time_ms - self.time_ms as f64;
-        if elapsed >= duration_ms {
-            return (self.target, 0.0);
-        }
-        let t = elapsed / duration_ms;
-        let distance = self.target - self.start;
-        let a = 3.0 * distance - 2.0 * self.slope;
-        let b = self.slope - 2.0 * distance;
-        (
-            self.start + t * (self.slope + t * (a + t * b)),
-            (self.slope + t * (2.0 * a + t * 3.0 * b)) / duration_ms,
-        )
-    }
+    spring: Spring,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -248,9 +208,21 @@ impl Renderer {
         let height = viewport.height as f32;
         let size = (theme.text_size * height / 1080.0).max(1.0);
         let line_height = size * theme.line_spacing;
-        let duration = match layout {
-            Layout::Scroll => f64::from(theme.scroll_duration_ms),
-            Layout::Stage => 0.0,
+        let duration_for = |distance| {
+            duration_for_distance
+                .and_then(|resolve| resolve(distance))
+                .map_or_else(
+                    || {
+                        f64::from(theme.scroll_duration_ms)
+                            + f64::from(theme.scroll_duration_per_line_ms) * distance as f64
+                    },
+                    f64::from,
+                )
+        };
+        let duration = if layout == Layout::Scroll {
+            duration_for(1)
+        } else {
+            0.0
         };
         let mut buffer = Buffer::new_empty(Metrics::new(size, line_height));
         buffer.set_size(Some(width * 0.8), None);
@@ -275,7 +247,7 @@ impl Renderer {
             let end_ms = timing.end_ms;
             let group_top = top;
             let mut group_width = 0.0_f32;
-            let mut has_lift = false;
+            let mut rtl = false;
             for (line_index, text) in cue.lines.iter().enumerate() {
                 let runs = &timing.lines[line_index];
                 let timed = runs.len() > 1;
@@ -301,7 +273,6 @@ impl Renderer {
                     .collect();
                 for run in runs {
                     motion_windows.extend(run.motion_window(cue.time_ms, end_ms));
-                    has_lift |= run.lift_ms > 0;
                 }
                 buffer.set_text(text, line_attrs, Shaping::Advanced, Some(Align::Left));
                 buffer.shape_until_scroll(&mut fonts, false);
@@ -312,6 +283,9 @@ impl Renderer {
                 };
                 let mut bottom: f32 = 0.0;
                 for line in buffer.layout_runs() {
+                    if line_index == 0 && line.line_top == 0.0 {
+                        rtl = line.rtl;
+                    }
                     group_width = group_width.max(line.line_w);
                     let line_start = line_starts.get(line.line_i).copied().unwrap_or(0);
                     let glyphs = line
@@ -328,7 +302,7 @@ impl Renderer {
                                 let last = char_bytes
                                     .partition_point(|&byte| byte < line_start + glyph.end)
                                     .min(last_char);
-                                let x = glyph.x + width * 0.1;
+                                let x = glyph.x;
                                 let (x, advance) = if glyph.level.is_rtl() {
                                     (x + glyph.w, -glyph.w)
                                 } else {
@@ -346,6 +320,7 @@ impl Renderer {
                                 }
                             });
                             Glyph {
+                                layout: glyph.clone(),
                                 physical: glyph
                                     .physical((width * 0.1, line.line_y - line.line_top), 1.0),
                                 offset_ms: motion.offset_ms,
@@ -359,6 +334,7 @@ impl Renderer {
                     rows.push(Row {
                         cue: index,
                         top: top + line.line_top,
+                        baseline: line.line_y - line.line_top,
                         glyphs,
                     });
                     bottom = line.line_top + line.line_height;
@@ -367,17 +343,22 @@ impl Renderer {
             }
             top = top.max(group_top + line_height);
             let target = f64::from((group_top + top) * 0.5);
-            if has_lift
-                && layout == Layout::Scroll
-                && let Some(end) = end_ms
-            {
-                motion_windows.push((end, end + i64::from(theme.scroll_duration_ms)));
+            if duration > 0.0 && !playback.unsynced && timing.active {
+                motion_windows.push((
+                    cue.time_ms,
+                    cue.time_ms
+                        .saturating_add(focus_duration(duration).ceil() as i64),
+                ));
+                if let Some(end) = end_ms {
+                    motion_windows.push((end, end.saturating_add(duration.ceil() as i64)));
+                }
             }
             cues.push(Keyframe {
                 top: group_top,
                 bottom: top,
                 width: group_width.min(width * 0.8),
                 target,
+                rtl,
             });
             top += size * 0.24;
         }
@@ -396,19 +377,7 @@ impl Renderer {
         let scroll_durations: Vec<_> = if !scrolls.is_empty()
             && (duration_for_distance.is_some() || theme.scroll_duration_per_line_ms > 0)
         {
-            (0..cues.len())
-                .map(|distance| {
-                    duration_for_distance
-                        .and_then(|resolve| resolve(distance))
-                        .map_or_else(
-                            || {
-                                f64::from(theme.scroll_duration_ms)
-                                    + f64::from(theme.scroll_duration_per_line_ms) * distance as f64
-                            },
-                            f64::from,
-                        )
-                })
-                .collect()
+            (0..cues.len()).map(duration_for).collect()
         } else {
             Vec::new()
         };
@@ -477,13 +446,15 @@ impl Renderer {
             range.filter_map(move |index| {
                 let cue = &self.cues[index];
                 let offset = self.focus - self.cue_scroll(scene, index);
-                let y = (cue.top + offset).max(0.0);
-                let clipped_height = (cue.bottom + offset).min(height) - y;
+                let scale = self.cue_scale(scene, index);
+                let inset = (cue.bottom - cue.top) * (1.0 - scale) / 2.0;
+                let y = (cue.top + offset + inset).max(0.0);
+                let clipped_height = (cue.bottom + offset - inset).min(height) - y;
                 (cue.width > 0.0 && clipped_height > 0.0).then_some(CueBounds {
                     cue: index,
-                    x: self.viewport.width as f32 * 0.1,
+                    x: self.cue_left(cue, scale),
                     y,
-                    width: cue.width,
+                    width: cue.width * scale,
                     height: clipped_height,
                 })
             })
@@ -528,8 +499,7 @@ impl Renderer {
         if scroll.checked_sub(1).is_some_and(|i| {
             let motion = &self.scrolls[i];
             if self.scroll_durations.is_empty() {
-                motion.start != motion.target
-                    && time_ms - (motion.time_ms as f64) < motion.duration_ms
+                motion.spring.moving(time_ms)
             } else {
                 self.glide_at(i, time_ms).is_some()
             }
@@ -573,7 +543,7 @@ impl Renderer {
         {
             first -= 1;
         }
-        (self.glide_start(first) != self.scrolls[last].target).then_some(Glide {
+        (self.glide_start(first) != self.scrolls[last].spring.target).then_some(Glide {
             first,
             last,
             time_ms,
@@ -583,16 +553,15 @@ impl Renderer {
     fn glide_start(&self, first: usize) -> f64 {
         first
             .checked_sub(1)
-            .map_or(self.cues[0].target, |i| self.scrolls[i].target)
+            .map_or(self.cues[0].target, |i| self.scrolls[i].spring.target)
     }
 
     fn scroll_range(&self, scene: Scene) -> (f32, f32) {
-        (
-            scene
-                .glide
-                .map_or(scene.scroll, |glide| self.glide_start(glide.first) as f32),
-            scene.scroll,
-        )
+        scene.glide.map_or((scene.scroll, scene.scroll), |glide| {
+            let start = self.glide_start(glide.first) as f32;
+            let padding = (scene.scroll - start).abs() * 0.02 + self.line_height;
+            (start - padding, scene.scroll + padding)
+        })
     }
 
     fn cue_scroll(&self, scene: Scene, cue: usize) -> f32 {
@@ -608,7 +577,7 @@ impl Renderer {
         {
             first -= 1;
         }
-        let (mut position, mut speed) = (self.glide_start(first), 0.0);
+        let mut state = (self.glide_start(first), 0.0);
         for index in first..=glide.last {
             let motion = &self.scrolls[index];
             let end = if index == glide.last {
@@ -616,17 +585,42 @@ impl Renderer {
             } else {
                 self.scrolls[index + 1].time_ms as f64
             };
-            (position, speed) = ScrollMotion::new(
-                motion.time_ms,
+            state = Spring::new(
+                motion.time_ms as f64,
                 duration(motion),
-                motion.target_cue,
-                motion.target,
-                position,
-                speed,
+                motion.spring.target,
+                state,
             )
-            .motion(end);
+            .sample(end);
         }
-        position as f32
+        state.0 as f32
+    }
+
+    fn cue_scale(&self, scene: Scene, index: usize) -> f32 {
+        if self.layout == Layout::Stage || self.playback.unsynced {
+            return 1.0;
+        }
+        let cue = &self.playback.cues[index];
+        let focus = match scene.motion_time_ms {
+            Some(time) if self.scroll_duration_ms > 0.0 && cue.active => {
+                let duration = focus_duration(self.scroll_duration_ms);
+                let start = cue.time_ms as f64;
+                let end = cue.end_ms.map_or(f64::INFINITY, |end| end as f64);
+                (1.0 - motion_remaining(time.min(end) - start, duration))
+                    * motion_remaining(time - end, duration)
+            }
+            _ => f32::from(scene.active_cue == Some(index)),
+        };
+        INACTIVE_SCALE + (1.0 - INACTIVE_SCALE) * focus
+    }
+
+    fn cue_left(&self, cue: &Keyframe, scale: f32) -> f32 {
+        self.viewport.width as f32 * 0.1
+            + if cue.rtl {
+                cue.width * (1.0 - scale)
+            } else {
+                0.0
+            }
     }
 
     fn scene_at(&self, time: Duration) -> Scene {
@@ -669,9 +663,9 @@ impl Renderer {
             |index| {
                 let motion = &self.scrolls[index];
                 if self.scroll_durations.is_empty() {
-                    motion.motion(time_ms).0
+                    motion.spring.sample(time_ms).0
                 } else {
-                    motion.target
+                    motion.spring.target
                 }
             },
         ) as f32;
@@ -686,7 +680,16 @@ impl Renderer {
         Scene {
             active_cue: Some(index),
             scroll: if self.layout == Layout::Stage {
-                self.cues[index].target as f32
+                let cue = &self.cues[index];
+                let space = self.viewport.height as f32 - (cue.bottom - cue.top);
+                let margin = (self.lift_distance as f32 + 1.0).min(space.max(0.0) / 2.0);
+                let target = cue.target as f32;
+                if space >= 0.0 {
+                    self.focus + cue.top
+                        - (self.focus - target + cue.top).clamp(margin, space - margin)
+                } else {
+                    target
+                }
             } else {
                 scroll
             },
@@ -727,25 +730,27 @@ impl Renderer {
             if stage && !is_active {
                 continue;
             }
-            let baseline = row.top + (self.focus - self.cue_scroll(scene, row.cue));
+            let scale = self.cue_scale(scene, row.cue);
+            let group = &self.cues[row.cue];
+            let x_origin = self.cue_left(group, scale);
+            let center = group.target as f32;
+            let baseline = center
+                + (row.top - center) * scale
+                + (self.focus - self.cue_scroll(scene, row.cue));
             let (base_y, subpixel) = SubpixelBin::new(baseline);
             let cue = &self.playback.cues[row.cue];
-            let cue_elapsed = scene.motion_time_ms.map(|time| time - cue.time_ms as f64);
-            let lift = scene.motion_time_ms.and_then(|time_ms| {
-                let end = cue.end_ms.map_or(time_ms, |end| end as f64);
+            let effects = scene.motion_time_ms.and_then(|time_ms| {
+                let end = cue.end_ms.map_or(f64::INFINITY, |end| end as f64);
                 let elapsed = time_ms.min(end) - cue.time_ms as f64;
-                let remaining = if cue.end_ms.is_some() && time_ms >= end {
-                    if time_ms - end >= self.scroll_duration_ms {
-                        return None;
-                    }
-                    let progress = ((time_ms - end) / self.scroll_duration_ms) as f32;
-                    1.0 - Easing::EaseInOut.sample(progress)
+                let remaining = if time_ms >= end {
+                    motion_remaining(time_ms - end, self.scroll_duration_ms)
                 } else {
                     1.0
                 };
-                (elapsed >= 0.0).then_some((elapsed, self.lift_distance * f64::from(remaining)))
+                (elapsed >= 0.0 && remaining > 0.0).then_some((elapsed, remaining))
             });
             for Glyph {
+                layout,
                 physical: glyph,
                 offset_ms,
                 lift_duration_ms,
@@ -754,12 +759,18 @@ impl Renderer {
                 letter_glow,
             } in &row.glyphs
             {
+                let scaled;
+                let glyph = if scale == 1.0 {
+                    glyph
+                } else {
+                    scaled = layout.physical((x_origin, row.baseline * scale), scale);
+                    &scaled
+                };
+                let (elapsed, remaining) = effects.unwrap_or((f64::NEG_INFINITY, 0.0));
                 let (ink, swipe, lit) = match (is_active, sweep) {
                     (true, Some(sweep)) => {
-                        let elapsed =
-                            cue_elapsed.unwrap_or(f64::NEG_INFINITY) - (*offset_ms).max(0) as f64;
                         let progress =
-                            progress(elapsed + sweep.lead_ms as f64, 0, sweep.duration_ms);
+                            sweep_progress(elapsed, *offset_ms, sweep.lead_ms, sweep.duration_ms);
                         // A one-character feather moves through the shaped glyphs.
                         let front = if sweep.whole_span {
                             progress
@@ -782,14 +793,8 @@ impl Renderer {
                     _ if self.playback.unsynced => (active, None, 1.0),
                     _ => (inactive, None, 0.0),
                 };
-                let lift_px = if let Some((elapsed, distance)) = lift
-                    && *lift_duration_ms > 0
-                {
-                    let progress = progress(elapsed, *offset_ms, *lift_duration_ms);
-                    distance * f64::from(self.lift_easing.sample(progress))
-                } else {
-                    0.0
-                };
+                let lift = lift_progress(elapsed, *offset_ms, *lift_duration_ms, self.lift_easing);
+                let lift_px = self.lift_distance * f64::from(lift * remaining * scale);
                 let lifted = f64::from(baseline) - lift_px;
                 if lifted < f64::from(-2.0 * self.line_height)
                     || lifted >= f64::from(self.viewport.height as f32 + self.line_height)
@@ -807,17 +812,9 @@ impl Renderer {
                         .as_ref()
                         .is_some_and(|image| image.content == SwashContent::Mask)
                 });
-                let glow = if is_active && *glow_ms > 0 {
-                    let elapsed =
-                        cue_elapsed.unwrap_or(f64::NEG_INFINITY) - (*offset_ms).max(0) as f64;
-                    if (0.0..*glow_ms as f64).contains(&elapsed) {
-                        (1.0 - elapsed / *glow_ms as f64) * f64::from(active.a()) / 255.0
-                    } else {
-                        0.0
-                    }
-                } else {
-                    0.0
-                };
+                let glow = f64::from(glow_progress(elapsed, *offset_ms, *glow_ms) * remaining)
+                    * f64::from(active.a())
+                    / 255.0;
                 let ink_opacity = u32::from(ink.a());
                 let blend = |dx, dy, src: Color| {
                     let x = (glyph.x + dx) as usize;
@@ -827,7 +824,9 @@ impl Renderer {
                             let local = if sweep.advance == 0.0 {
                                 0.0
                             } else {
-                                ((x as f32 + 0.5 - sweep.x) / sweep.advance).clamp(0.0, 1.0)
+                                ((x as f32 + 0.5 - x_origin - sweep.x * scale)
+                                    / (sweep.advance * scale))
+                                    .clamp(0.0, 1.0)
                             };
                             let lit = if sweep.whole_span {
                                 front
@@ -901,17 +900,14 @@ fn scroll_motions(cues: &[Keyframe], theme: &Theme, playback: &Playback) -> Vec<
     for (time_ms, target_index) in playback.scroll_triggers(theme) {
         let target = cues[target_index].target;
         let duration_ms = f64::from(theme.scroll_duration_ms);
-        let (start, speed) = motions.last().map_or((cues[0].target, 0.0), |previous| {
-            previous.motion(time_ms as f64)
+        let state = motions.last().map_or((cues[0].target, 0.0), |previous| {
+            previous.spring.sample(time_ms as f64)
         });
-        motions.push(ScrollMotion::new(
+        motions.push(ScrollMotion {
             time_ms,
-            duration_ms,
-            target_index,
-            target,
-            start,
-            speed,
-        ));
+            target_cue: target_index,
+            spring: Spring::new(time_ms as f64, duration_ms, target, state),
+        });
     }
     motions
 }
@@ -1308,7 +1304,7 @@ mod tests {
             .find(|bounds| bounds.cue == 1)
             .unwrap();
         assert_eq!(before.x, 64.0);
-        assert!(before.height >= 2.0 * renderer.line_height - 0.001);
+        assert!(before.height >= 2.0 * renderer.line_height * INACTIVE_SCALE - 0.001);
 
         renderer.frame_at(at(1400));
         let during = renderer
@@ -1316,7 +1312,8 @@ mod tests {
             .find(|bounds| bounds.cue == 1)
             .unwrap();
         assert!(during.y < before.y);
-        assert_eq!(during.width, before.width);
+        assert!(during.width > before.width);
+        assert_eq!(during.width, renderer.cues[1].width);
 
         renderer.frame_at(at(2650));
         let visible: Vec<_> = renderer.visible_cues().collect();
@@ -1331,7 +1328,8 @@ mod tests {
         let mut renderer = fixture(&Theme::default());
         let at = Duration::from_millis;
         assert_eq!(renderer.next_update(at(0)), Some(at(400)));
-        assert_eq!(renderer.next_update(at(400)), Some(at(1200)));
+        assert_eq!(renderer.next_update(at(400)), Some(at(400)));
+        assert_eq!(renderer.next_update(at(560)), Some(at(1200)));
         assert_eq!(renderer.next_update(at(1201)), Some(at(1201)));
         assert_eq!(renderer.next_update(at(1450)), Some(at(2000)));
         assert_eq!(renderer.next_update(at(6000)), None);
@@ -1641,8 +1639,10 @@ mod tests {
         let renderer = fixture(&Theme::default());
         for next in 3..=5 {
             let scroll = &renderer.scrolls[next];
-            let previous = renderer.scrolls[next - 1].motion(scroll.time_ms as f64);
-            let current = scroll.motion(scroll.time_ms as f64);
+            let previous = renderer.scrolls[next - 1]
+                .spring
+                .sample(scroll.time_ms as f64);
+            let current = scroll.spring.sample(scroll.time_ms as f64);
             assert!((current.0 - previous.0).abs() < 1e-9);
             assert!((current.1 - previous.1).abs() < 1e-9);
         }

@@ -7,7 +7,10 @@ use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, ImageData};
 
 use crate::{
     Cue, Diagnostic, Layout, Lyric, LyricFormat, Renderer, Theme, Timeline, Viewport,
-    playback::{Playback, progress},
+    playback::{
+        INACTIVE_SCALE, Playback, Spring, focus_duration, glow_progress, lift_progress,
+        motion_remaining, sweep_progress,
+    },
 };
 
 #[derive(Deserialize, Serialize)]
@@ -254,6 +257,7 @@ pub struct PlaybackTimeline {
     credits: Option<Cue>,
     theme: Theme,
     scrolls: Vec<(i64, usize)>,
+    spring: Spring,
 }
 
 #[wasm_bindgen]
@@ -284,6 +288,7 @@ impl PlaybackTimeline {
             credits,
             theme,
             scrolls,
+            spring: Spring::default(),
         })
     }
 
@@ -317,6 +322,7 @@ impl PlaybackTimeline {
             cues: Vec<ViewCue<'a>>,
             unsynced: bool,
             theme: &'a Theme,
+            inactive_scale: f32,
         }
         let cues = self
             .timeline
@@ -356,6 +362,7 @@ impl PlaybackTimeline {
             cues,
             unsynced: self.playback.unsynced,
             theme: &self.theme,
+            inactive_scale: INACTIVE_SCALE,
         })
         .map_err(js_error)
     }
@@ -405,29 +412,21 @@ impl PlaybackTimeline {
             }
             let highlighted_through = cue.highlighted_through(elapsed);
             for run in cue.lines.iter().flatten() {
-                let since_start = elapsed - run.offset_ms.max(0) as f64;
                 let (highlight, lift, glow) = (
                     if run.highlight_ms > 0 {
-                        progress(since_start + run.lead_ms as f64, 0, run.highlight_ms)
+                        sweep_progress(elapsed, run.offset_ms, run.lead_ms, run.highlight_ms)
                     } else if run.offset_ms <= highlighted_through {
                         1.0
                     } else {
                         0.0
                     },
-                    if run.lift_ms > 0 {
-                        self.theme.syllable_lift_easing.sample(progress(
-                            elapsed,
-                            run.offset_ms,
-                            run.lift_ms,
-                        ))
-                    } else {
-                        0.0
-                    },
-                    if run.glow_ms > 0 && since_start >= 0.0 {
-                        1.0 - progress(elapsed, run.offset_ms, run.glow_ms)
-                    } else {
-                        0.0
-                    },
+                    lift_progress(
+                        elapsed,
+                        run.offset_ms,
+                        run.lift_ms,
+                        self.theme.syllable_lift_easing,
+                    ),
+                    glow_progress(elapsed, run.offset_ms, run.glow_ms),
                 );
                 if let Some((start, end)) = run.motion_window(cue.time_ms, cue.end_ms)
                     && time_ms < end as f64
@@ -442,6 +441,26 @@ impl PlaybackTimeline {
             state[2] = update;
         }
         Ok(state)
+    }
+
+    #[wasm_bindgen(js_name = setScrollTarget)]
+    pub fn set_scroll_target(&mut self, now: f64, target: f64, duration_ms: f64) {
+        self.spring = Spring::new(now, duration_ms, target, self.spring.sample(now));
+    }
+
+    #[wasm_bindgen(js_name = scrollPositionAt)]
+    pub fn scroll_position_at(&self, now: f64) -> f64 {
+        self.spring.sample(now).0
+    }
+
+    #[wasm_bindgen(js_name = focusDuration)]
+    pub fn focus_duration(&self, duration_ms: f64) -> f64 {
+        focus_duration(duration_ms)
+    }
+
+    #[wasm_bindgen(js_name = motionRemaining)]
+    pub fn motion_remaining(&self, elapsed_ms: f64, duration_ms: f64) -> f32 {
+        motion_remaining(elapsed_ms, duration_ms)
     }
 }
 

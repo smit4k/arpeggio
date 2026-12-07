@@ -24,13 +24,107 @@ export async function checkDomBrowser(browser, origin, protocol, screenshots) {
         await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
         await shot("zoom");
         await view.evaluate((element) => { element.playing = false; });
-        assert.deepEqual(errors, []);
         if (backend === "dom" && deviceScaleFactor === 2) await checkBehavior(page, view);
+        if (backend === "dom") await checkMotion(page, view);
+        assert.deepEqual(errors, []);
       } finally {
         await context.close();
       }
     }
   }
+}
+
+async function checkMotion(page, view) {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.setViewportSize({ width: 300, height: 520 });
+  await view.evaluate((element) => {
+    element.style.cssText = "--arpeggio-font-size: 32px;";
+    element.layout = "scroll";
+    element.theme = { long_word_threshold_ms: 300, scroll_duration_ms: 320 };
+    element.lyrics = [
+      { text: "Counterilluminationelectroencephalographically", startMs: 1_000, syllables: [
+        { byteStart: 0, offsetMs: 0 },
+      ] },
+      { text: "Fast cue", startMs: 1_800 },
+      { text: "Next cue", startMs: 1_890 },
+      { text: "Final cue", startMs: 2_040 },
+    ];
+    element.currentTime = 1.4;
+  });
+  const run = view.locator('[aria-current] [part="syllable"]').filter({ hasText: "Counterillumination" });
+  const atTime = (time, position) => view.evaluate(async (element, { time, position }) => {
+    element.currentTime = time;
+    for (let i = 0; i < 60; i++) {
+      await new Promise(requestAnimationFrame);
+      const run = element.shadowRoot.querySelector('[aria-current] [part="syllable"]');
+      if (run && (position === "empty" ? run.dataset.fill === "empty" : run.style.backgroundPositionX === position)) {
+        const style = getComputedStyle(run);
+        const offset = new DOMMatrix(getComputedStyle(run.closest(".dom-line")).transform).m42;
+        return [style.backgroundImage, style.color, offset, style.textShadow, run.getClientRects().length];
+      }
+    }
+    throw new Error(`Timed run did not reach ${position}`);
+  }, { time, position });
+  await run.waitFor();
+  const midway = await atTime(1.4, "50%");
+  assert.match(midway[0], /linear-gradient/);
+  assert(midway[2] < 0);
+  assert.notEqual(midway[3], "none");
+  assert(midway[4] > 1);
+  const later = await atTime(1.424, "47%");
+  assert(later[2] < midway[2] && midway[2] - later[2] < 0.125);
+  assert.equal((await atTime(1, "empty"))[0], "none");
+  assert.deepEqual(await atTime(1.4, "50%"), midway);
+  await atTime(1.76, "5%");
+
+  const samples = await view.evaluate(async (element) => {
+    const root = element.shadowRoot;
+    const track = root.querySelector(".dom-track");
+    const outgoing = root.querySelector('[data-cue="0"] .dom-run');
+    const position = () => new DOMMatrix(getComputedStyle(track).transform).m42;
+    const startPosition = position();
+    const samples = [];
+    element.playing = true;
+    let start;
+    do {
+      const now = await new Promise(requestAnimationFrame);
+      start ??= now;
+      samples.push({
+        cue: element.renderer.activeCue, position: position(),
+        lift: new DOMMatrix(getComputedStyle(outgoing.closest(".dom-line")).transform).m42,
+        scale: new DOMMatrix(getComputedStyle(outgoing.closest(".dom-cue")).transform).a,
+      });
+      element.currentTime = 1.76 + (now - start) / 1_000;
+    } while (element.currentTime < 2.42);
+    element.playing = false;
+    return { samples, startPosition };
+  });
+  const afterHandoff = samples.samples.find((sample) => sample.cue === 1);
+  assert(afterHandoff.lift < 0 && afterHandoff.scale > 0.97);
+  assert(Math.abs(afterHandoff.position - samples.startPosition) < 2);
+  assert.equal(samples.samples.at(-1).lift, 0);
+  assert.equal(samples.samples.at(-1).scale, 0.97);
+  assert.deepEqual(await atTime(1.4, "50%"), midway);
+
+  await view.evaluate((element) => {
+    element.style.cssText = "--arpeggio-font-size: 32px; background: black;";
+    element.layout = "stage";
+    element.theme = {
+      active_color: "#ffffff", inactive_color: "#ffffff", syllable_lift_px: 7.2, syllable_lift_easing: "linear",
+    };
+    element.lyrics = [{ text: "Moon", startMs: 0, endMs: 2_000 }];
+  });
+  const paintAt = async (seconds) => {
+    await view.evaluate((element, time) => { element.currentTime = time; }, seconds);
+    await page.waitForFunction((progress) => {
+      const line = document.querySelector("arpeggio-lyrics").shadowRoot.querySelector("[data-stage] .dom-line");
+      return Math.abs(line?.getAnimations()[0]?.currentTime - progress) < 1e-6;
+    }, seconds / 2);
+    return view.screenshot();
+  };
+  const first = await paintAt(.128);
+  assert.notDeepEqual(await paintAt(.152), first, "A fractional lift should change the rendered pixels");
+  assert.deepEqual(await paintAt(.128), first, "Seeking backward should restore the same fractional position");
 }
 
 async function checkBehavior(page, view) {
@@ -70,12 +164,12 @@ async function checkBehavior(page, view) {
   assert.equal(await current.getAttribute("aria-label"), "hello שלום 世界 / A translation");
   const runs = current.locator('[part="syllable"]');
   assert.deepEqual(await runs.allTextContents(), ["hello ", "שלום ", "世界"]);
-  assert.equal(await runs.nth(0).evaluate((run) => run.style.getPropertyValue("--progress")), "50%");
+  assert.equal(await runs.nth(0).evaluate((run) => run.style.backgroundPositionX), "50%");
   assert.equal(await runs.nth(1).evaluate((run) => getComputedStyle(run).getPropertyValue("--direction").trim()), "to left");
   await setTime(1.55);
   await page.waitForFunction(() =>
     document.querySelector("arpeggio-lyrics").shadowRoot.querySelectorAll('[part="syllable"]')[1]
-      ?.style.getPropertyValue("--progress") === "50%");
+      ?.style.backgroundPositionX === "50%");
 
   const stageBox = await view.evaluate((element) => element.renderer.stageBox);
   assert(stageBox.width > 0 && stageBox.height > 0);
@@ -112,11 +206,16 @@ async function checkBehavior(page, view) {
   await setTime(1.55);
   await current.press("Enter");
   assert.deepEqual(await view.evaluate((element) => [element.currentTime, element.lastSeek]), [1, 1]);
+  await setTime(1.55);
+  await current.click();
+  assert.deepEqual(await view.evaluate((element) => [element.currentTime, element.lastSeek]), [1, 1]);
 
   await page.emulateMedia({ reducedMotion: "reduce" });
   await setTime(1.55);
-  await page.waitForFunction(() => [...document.querySelector("arpeggio-lyrics").shadowRoot
-    .querySelectorAll('[part="syllable"]')].every((run) => run.style.getPropertyValue("--lift") === "0"));
+  await page.waitForFunction(() => {
+    const runs = [...document.querySelector("arpeggio-lyrics").shadowRoot.querySelectorAll('[part="syllable"]')];
+    return runs.length && runs.every((run) => !run.hasAttribute("data-lift"));
+  });
 
   await view.evaluate(async (element) => {
     const audio = document.createElement("audio");
@@ -144,11 +243,14 @@ async function checkBehavior(page, view) {
     play.id = "media-play";
     play.style.cssText = "position: fixed; top: 0; left: 0; z-index: 10";
     play.textContent = "Play audio";
-    play.onclick = () => element.mediaElement.play();
+    play.onclick = async () => {
+      await element.mediaElement.play();
+      play.dataset.started = "";
+    };
     document.body.append(play);
   });
   await page.locator("#media-play").click();
-  await page.waitForFunction(() => document.querySelector("audio").paused === false);
+  await page.locator("#media-play[data-started]").waitFor();
   await view.evaluate((element) => { element.mediaElement.currentTime = 3.5; });
   await waitForCue(2);
   await view.evaluate((element) => {
