@@ -169,9 +169,9 @@ impl Playback {
                             .map(|span| span.offset_ms),
                     );
                     let synced = !unsynced && index < lyrics_count;
-                    let animated = synced
-                        && !force_line
-                        && (!spans.is_empty() || text.split_whitespace().take(2).count() == 1);
+                    // Only syllable timing drives a swipe or lift. A line-only cue lights up as a
+                    // whole line rather than inventing timing inside it.
+                    let animated = synced && !spans.is_empty();
                     let fade = (synced && spans.is_empty())
                         .then_some(theme.line_synced_animation_delay_ms)
                         .flatten();
@@ -208,11 +208,6 @@ impl Playback {
                                 let duration = span_ms.unwrap_or(330);
                                 run.highlight_ms = if let Some(delay) = fade {
                                     i64::from(delay)
-                                } else if spans.is_empty() && explicit_end.is_none() {
-                                    // A line-only cue can be followed by silence before the next cue.
-                                    duration.min(330)
-                                } else if spans.is_empty() {
-                                    duration
                                 } else {
                                     run.lead_ms =
                                         ((duration as f64 * theme.swipe_lead_ratio).round() as i64)

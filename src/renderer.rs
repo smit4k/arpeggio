@@ -1217,7 +1217,7 @@ mod tests {
             Renderer::new_with_layout(&timeline, viewport, &Theme::default(), [], Layout::Stage)
                 .unwrap();
         assert!(renderer.frame_at(at(99)).rgba.iter().all(|&byte| byte == 0));
-        assert_eq!(renderer.next_update(at(100)), Some(at(100)));
+        assert_eq!(renderer.next_update(at(100)), Some(at(250)));
         let frame = renderer.frame_at(at(100));
         assert_eq!(frame.active_cue, Some(0));
         let first = frame.rgba.to_vec();
@@ -1529,7 +1529,7 @@ mod tests {
     }
 
     #[test]
-    fn regular_lrc_lifts_single_word_lines_from_the_line_timestamp() {
+    fn line_only_single_word_lines_light_up_without_invented_timing() {
         let timeline = Timeline::parse("[00:01]Rise!\n[00:03]Two words");
         let viewport = Viewport {
             width: 640,
@@ -1545,54 +1545,47 @@ mod tests {
         let mut still =
             Renderer::new_with_layout(&timeline, viewport, &still_theme, [], Layout::Stage)
                 .unwrap();
+        assert!(
+            renderer
+                .rows
+                .iter()
+                .flat_map(|row| &row.glyphs)
+                .all(|glyph| { glyph.lift_duration_ms == 0 && glyph.sweep.is_none() })
+        );
         let at = Duration::from_millis;
         assert_eq!(renderer.next_update(at(999)), Some(at(1000)));
-        assert_eq!(
-            renderer.frame_at(at(1000)).rgba,
-            still.frame_at(at(1000)).rgba
-        );
-        assert_eq!(renderer.next_update(at(1500)), Some(at(1500)));
-        assert_ne!(
-            renderer.frame_at(at(1500)).rgba,
-            still.frame_at(at(1500)).rgba
-        );
-        assert_eq!(
-            renderer.frame_at(at(3500)).rgba,
-            still.frame_at(at(3500)).rgba
-        );
-        assert_eq!(renderer.next_update(at(3500)), Some(at(5000)));
+        for time in [1000, 1500, 3500] {
+            assert_eq!(
+                renderer.frame_at(at(time)).rgba,
+                still.frame_at(at(time)).rgba
+            );
+        }
+        assert_eq!(renderer.next_update(at(1000)), Some(at(3000)));
     }
 
     #[test]
-    fn a_single_word_sweep_finishes_before_a_pause_between_cues() {
+    fn line_only_single_word_cues_highlight_at_once_and_idle_until_the_next_cue() {
         let timeline = Timeline::parse(
             "[00:03.66]Yeah\n[00:10.50]Yeah\n[00:15.31]Yeah\n[00:20.35]Yep\n[00:20.55]Two words",
         );
-        let theme = Theme {
-            syllable_lift_px: 0.0,
-            ..Theme::default()
-        };
         let viewport = Viewport {
             width: 640,
             height: 480,
         };
         let mut renderer =
-            Renderer::new_with_layout(&timeline, viewport, &theme, [], Layout::Stage).unwrap();
+            Renderer::new_with_layout(&timeline, viewport, &Theme::default(), [], Layout::Stage)
+                .unwrap();
         let at = Duration::from_millis;
         for (start, next) in [(3660, 10500), (10500, 15310), (15310, 20350)] {
-            assert_eq!(renderer.next_update(at(start + 329)), Some(at(start + 329)));
-            assert_eq!(renderer.next_update(at(start + 330)), Some(at(next)));
-            let settled = renderer.frame_at(at(start + 330));
+            let lit = renderer.frame_at(at(start));
             assert!(
-                settled
-                    .rgba
+                lit.rgba
                     .chunks_exact(4)
                     .any(|pixel| pixel == [247, 240, 224, 255])
             );
+            assert_eq!(renderer.next_update(at(start)), Some(at(next)));
             assert!(!renderer.frame_at(at(next - 1)).redrawn);
         }
-        let last = renderer.rows[3].glyphs[0].sweep.as_ref().unwrap();
-        assert_eq!(last.duration_ms, 200);
     }
 
     #[test]
