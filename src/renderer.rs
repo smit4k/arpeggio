@@ -10,8 +10,9 @@ use thiserror::Error;
 use crate::{
     Easing, Theme, Timeline,
     playback::{
-        INACTIVE_SCALE, Playback, Spring, focus_duration, glow_progress, lift_progress,
-        motion_remaining, sweep_progress,
+        INACTIVE_SCALE, Playback, STAGGER_LINES, Spring, distance_opacity, focus_duration,
+        focus_progress, glow_progress, lift_progress, motion_remaining, stagger_delay,
+        sweep_progress,
     },
     theme::rgba,
 };
@@ -74,6 +75,7 @@ pub struct Renderer {
     scrolls: Vec<ScrollMotion>,
     scroll_durations: Vec<f64>,
     max_scroll_ms: f64,
+    stagger_ms: f64,
     playback: Playback,
     motion_windows: Vec<(i64, i64)>,
     colors: [Color; 3],
@@ -82,6 +84,9 @@ pub struct Renderer {
     scroll_duration_ms: f64,
     lift_distance: f64,
     lift_easing: Easing,
+    line_lift: f32,
+    distance_fade: f32,
+    pitch: f32,
     last_frame: Option<Scene>,
 }
 
@@ -133,14 +138,8 @@ struct Scene {
     scroll: f32,
     highlighted_through_ms: i64,
     motion_time_ms: Option<f64>,
-    glide: Option<Glide>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Glide {
-    first: usize,
-    last: usize,
-    time_ms: f64,
+    /// The playback time while a scroll is under way, when each cue samples its own position.
+    scroll_time_ms: Option<f64>,
 }
 
 impl Renderer {
@@ -381,7 +380,17 @@ impl Renderer {
         } else {
             Vec::new()
         };
-        let max_scroll_ms = scroll_durations.iter().copied().fold(0.0, f64::max);
+        let max_scroll_ms = if scroll_durations.is_empty() {
+            f64::from(theme.scroll_duration_ms)
+        } else {
+            scroll_durations.iter().copied().fold(0.0, f64::max)
+        };
+        let synced_scroll = layout == Layout::Scroll && !playback.unsynced;
+        let stagger_ms = if synced_scroll && max_scroll_ms > 0.0 {
+            f64::from(theme.scroll_stagger_ms)
+        } else {
+            0.0
+        };
 
         Ok(Self {
             viewport,
@@ -394,6 +403,7 @@ impl Renderer {
             scrolls,
             scroll_durations,
             max_scroll_ms,
+            stagger_ms,
             playback,
             motion_windows,
             colors,
@@ -402,6 +412,17 @@ impl Renderer {
             scroll_duration_ms: duration,
             lift_distance: f64::from(theme.syllable_lift_px) * f64::from(size) / 72.0,
             lift_easing: theme.syllable_lift_easing,
+            line_lift: if synced_scroll {
+                theme.active_line_lift_px * size / 72.0
+            } else {
+                0.0
+            },
+            distance_fade: if synced_scroll {
+                theme.distance_fade
+            } else {
+                0.0
+            },
+            pitch: line_height + size * 0.24,
             last_frame: None,
         })
     }
@@ -445,8 +466,9 @@ impl Renderer {
             };
             range.filter_map(move |index| {
                 let cue = &self.cues[index];
-                let offset = self.focus - self.cue_scroll(scene, index);
-                let scale = self.cue_scale(scene, index);
+                let focus = self.cue_focus(scene, index);
+                let offset = self.focus - self.cue_scroll(scene, index) - self.line_lift * focus;
+                let scale = cue_scale(focus);
                 let inset = (cue.bottom - cue.top) * (1.0 - scale) / 2.0;
                 let y = (cue.top + offset + inset).max(0.0);
                 let clipped_height = (cue.bottom + offset - inset).min(height) - y;
@@ -496,14 +518,7 @@ impl Renderer {
         let scroll = self
             .scrolls
             .partition_point(|scroll| scroll.time_ms as f64 <= time_ms);
-        if scroll.checked_sub(1).is_some_and(|i| {
-            let motion = &self.scrolls[i];
-            if self.scroll_durations.is_empty() {
-                motion.spring.moving(time_ms)
-            } else {
-                self.glide_at(i, time_ms).is_some()
-            }
-        }) {
+        if self.scroll_chain(time_ms).is_some() {
             return Some(time);
         }
         if let Some(motion) = self.scrolls.get(scroll) {
@@ -532,56 +547,82 @@ impl Renderer {
             .map(|&(_, end)| end as f64)
     }
 
-    fn glide_at(&self, last: usize, time_ms: f64) -> Option<Glide> {
-        if time_ms - self.scrolls[last].time_ms as f64 >= self.max_scroll_ms {
+    /// The first and last scroll triggers of a motion still under way, counting the delay of
+    /// the line that trails it furthest.
+    fn scroll_chain(&self, time_ms: f64) -> Option<(usize, usize)> {
+        let window = self.max_scroll_ms + stagger_delay(self.stagger_ms, STAGGER_LINES);
+        let last = self
+            .scrolls
+            .partition_point(|motion| motion.time_ms as f64 <= time_ms)
+            .checked_sub(1)?;
+        if window <= 0.0 || time_ms - self.scrolls[last].time_ms as f64 >= window {
             return None;
         }
         let mut first = last;
         while first > 0
-            && ((self.scrolls[first].time_ms - self.scrolls[first - 1].time_ms) as f64)
-                < self.max_scroll_ms
+            && ((self.scrolls[first].time_ms - self.scrolls[first - 1].time_ms) as f64) < window
         {
             first -= 1;
         }
-        (self.glide_start(first) != self.scrolls[last].spring.target).then_some(Glide {
-            first,
-            last,
-            time_ms,
-        })
+        let target = self.scrolls[last].spring.target;
+        (self.settled_before(first) != target
+            || self.scrolls[first..last]
+                .iter()
+                .any(|motion| motion.spring.target != target))
+        .then_some((first, last))
     }
 
-    fn glide_start(&self, first: usize) -> f64 {
+    fn settled_before(&self, first: usize) -> f64 {
         first
             .checked_sub(1)
             .map_or(self.cues[0].target, |i| self.scrolls[i].spring.target)
     }
 
     fn scroll_range(&self, scene: Scene) -> (f32, f32) {
-        scene.glide.map_or((scene.scroll, scene.scroll), |glide| {
-            let start = self.glide_start(glide.first) as f32;
-            let padding = (scene.scroll - start).abs() * 0.02 + self.line_height;
-            (start - padding, scene.scroll + padding)
-        })
+        let Some((first, last)) = scene
+            .scroll_time_ms
+            .and_then(|time| self.scroll_chain(time))
+        else {
+            return (scene.scroll, scene.scroll);
+        };
+        let start = self.settled_before(first) as f32;
+        let (low, high) = self.scrolls[first..=last].iter().fold(
+            (start.min(scene.scroll), start.max(scene.scroll)),
+            |(low, high), motion| {
+                let target = motion.spring.target as f32;
+                (low.min(target), high.max(target))
+            },
+        );
+        let padding = (high - low) * 0.02 + self.line_height;
+        (low - padding, high + padding)
     }
 
-    fn cue_scroll(&self, scene: Scene, cue: usize) -> f32 {
-        let Some(glide) = scene.glide else {
-            return scene.scroll;
+    /// A cue's position along the scroll it follows, before the stagger delays it.
+    fn base_scroll(&self, cue: usize, time_ms: f64) -> f64 {
+        let Some(last) = self
+            .scrolls
+            .partition_point(|motion| motion.time_ms as f64 <= time_ms)
+            .checked_sub(1)
+        else {
+            return self.cues[0].target;
         };
+        if self.scroll_durations.is_empty() {
+            return self.scrolls[last].spring.sample(time_ms).0;
+        }
         let duration =
             |motion: &ScrollMotion| self.scroll_durations[cue.abs_diff(motion.target_cue)];
-        let mut first = glide.last;
-        while first > glide.first
+        let mut first = last;
+        while first > 0
             && ((self.scrolls[first].time_ms - self.scrolls[first - 1].time_ms) as f64)
                 < duration(&self.scrolls[first - 1])
         {
             first -= 1;
         }
-        let mut state = (self.glide_start(first), 0.0);
-        for index in first..=glide.last {
+        let mut state = (self.settled_before(first), 0.0);
+        for index in first..=last {
             let motion = &self.scrolls[index];
-            let end = if index == glide.last {
-                glide.time_ms
+            let end = if index == last {
+                time_ms
             } else {
                 self.scrolls[index + 1].time_ms as f64
             };
@@ -593,25 +634,79 @@ impl Renderer {
             )
             .sample(end);
         }
-        state.0 as f32
+        state.0
     }
 
-    fn cue_scale(&self, scene: Scene, index: usize) -> f32 {
+    /// Fractional cue index at a scroll position.
+    fn cue_position(&self, scroll: f64) -> f64 {
+        let next = self.cues.partition_point(|cue| cue.target <= scroll);
+        if next == 0 {
+            return 0.0;
+        }
+        let Some(after) = self.cues.get(next) else {
+            return (next - 1) as f64;
+        };
+        let before = self.cues[next - 1].target;
+        (next - 1) as f64 + (scroll - before) / (after.target - before)
+    }
+
+    /// Lines past the lead position, in the direction of travel, replay the same motion a
+    /// little later so a cue change ripples down the view instead of moving it as one slab.
+    fn cue_scroll_at(&self, cue: usize, time_ms: f64) -> f64 {
+        let base = self.base_scroll(cue, time_ms);
+        if self.stagger_ms == 0.0 {
+            return base;
+        }
+        let Some(last) = self
+            .scrolls
+            .partition_point(|motion| motion.time_ms as f64 <= time_ms)
+            .checked_sub(1)
+        else {
+            return base;
+        };
+        let direction = (self.scrolls[last].spring.target - self.settled_before(last)).signum();
+        let behind = (cue as f64 - self.cue_position(base)) * direction;
+        let delay = stagger_delay(self.stagger_ms, behind);
+        if delay > 0.0 {
+            self.base_scroll(cue, time_ms - delay)
+        } else {
+            base
+        }
+    }
+
+    fn cue_scroll(&self, scene: Scene, cue: usize) -> f32 {
+        scene
+            .scroll_time_ms
+            .map_or(scene.scroll, |time| self.cue_scroll_at(cue, time) as f32)
+    }
+
+    /// How far a cue has come into focus, from zero to one.
+    fn cue_focus(&self, scene: Scene, index: usize) -> f32 {
         if self.layout == Layout::Stage || self.playback.unsynced {
             return 1.0;
         }
         let cue = &self.playback.cues[index];
-        let focus = match scene.motion_time_ms {
+        match scene.motion_time_ms {
             Some(time) if self.scroll_duration_ms > 0.0 && cue.active => {
-                let duration = focus_duration(self.scroll_duration_ms);
                 let start = cue.time_ms as f64;
                 let end = cue.end_ms.map_or(f64::INFINITY, |end| end as f64);
-                (1.0 - motion_remaining(time.min(end) - start, duration))
-                    * motion_remaining(time - end, duration)
+                focus_progress(
+                    time.min(end) - start,
+                    time - end,
+                    focus_duration(self.scroll_duration_ms),
+                )
             }
             _ => f32::from(scene.active_cue == Some(index)),
-        };
-        INACTIVE_SCALE + (1.0 - INACTIVE_SCALE) * focus
+        }
+    }
+
+    /// Opacity from a cue's distance to the focus line, so lines fall away from the active one.
+    fn cue_opacity(&self, scene: Scene, index: usize) -> f32 {
+        if self.distance_fade == 0.0 {
+            return 1.0;
+        }
+        let distance = self.cues[index].target as f32 - self.cue_scroll(scene, index);
+        distance_opacity(self.distance_fade, distance / self.pitch)
     }
 
     fn cue_left(&self, cue: &Keyframe, scale: f32) -> f32 {
@@ -626,12 +721,12 @@ impl Renderer {
     fn scene_at(&self, time: Duration) -> Scene {
         let time_ms = time.as_nanos() as f64 / 1_000_000.0;
         let current = self.playback.current(time_ms);
-        let blank = |scroll, motion_time_ms, glide| Scene {
+        let blank = |scroll, motion_time_ms, scroll_time_ms| Scene {
             active_cue: None,
             scroll,
             highlighted_through_ms: i64::MIN,
             motion_time_ms,
-            glide,
+            scroll_time_ms,
         };
         if self.playback.unsynced {
             let position = self.playback.passive_position(time_ms);
@@ -649,9 +744,7 @@ impl Renderer {
             .scrolls
             .partition_point(|motion| motion.time_ms as f64 <= time_ms);
         let scroll = scroll.checked_sub(1);
-        let glide = scroll
-            .filter(|_| !self.scroll_durations.is_empty())
-            .and_then(|index| self.glide_at(index, time_ms));
+        let scroll_time_ms = self.scroll_chain(time_ms).map(|_| time_ms);
         let scroll = scroll.map_or_else(
             || {
                 if self.layout == Layout::Scroll {
@@ -670,11 +763,11 @@ impl Renderer {
             },
         ) as f32;
         if current.is_none() {
-            return blank(scroll, None, glide);
+            return blank(scroll, None, scroll_time_ms);
         }
         let motion_time_ms = self.motion_window_end(time_ms).map(|end| time_ms.min(end));
         let Some(index) = self.playback.active(current, time_ms) else {
-            return blank(scroll, motion_time_ms, glide);
+            return blank(scroll, motion_time_ms, scroll_time_ms);
         };
         let timing = &self.playback.cues[index];
         Scene {
@@ -695,7 +788,7 @@ impl Renderer {
             },
             highlighted_through_ms: timing.highlighted_through(time_ms - timing.time_ms as f64),
             motion_time_ms,
-            glide,
+            scroll_time_ms,
         }
     }
 
@@ -730,15 +823,24 @@ impl Renderer {
             if stage && !is_active {
                 continue;
             }
-            let scale = self.cue_scale(scene, row.cue);
+            let focus = self.cue_focus(scene, row.cue);
+            let scale = cue_scale(focus);
             let group = &self.cues[row.cue];
             let x_origin = self.cue_left(group, scale);
             let center = group.target as f32;
-            let baseline = center
-                + (row.top - center) * scale
+            let baseline = center + (row.top - center) * scale - self.line_lift * focus
                 + (self.focus - self.cue_scroll(scene, row.cue));
             let (base_y, subpixel) = SubpixelBin::new(baseline);
+            let fade = (self.cue_opacity(scene, row.cue) * 256.0).round() as u32;
             let cue = &self.playback.cues[row.cue];
+            // A departing cue keeps its highlight and lets it dim with the focus.
+            let lit_cue = is_active || (!stage && focus > 0.0);
+            // The highlight brightens and dims with the focus so a cue change never snaps.
+            let level = if stage || self.playback.unsynced {
+                1.0
+            } else {
+                focus
+            };
             let effects = scene.motion_time_ms.and_then(|time_ms| {
                 let end = cue.end_ms.map_or(f64::INFINITY, |end| end as f64);
                 let elapsed = time_ms.min(end) - cue.time_ms as f64;
@@ -767,7 +869,14 @@ impl Renderer {
                     &scaled
                 };
                 let (elapsed, remaining) = effects.unwrap_or((f64::NEG_INFINITY, 0.0));
-                let (ink, swipe, lit) = match (is_active, sweep) {
+                let highlighted_through = if is_active {
+                    scene.highlighted_through_ms
+                } else if effects.is_some() {
+                    cue.highlighted_through(elapsed)
+                } else {
+                    i64::MIN
+                };
+                let (ink, swipe, lit) = match (lit_cue && effects.is_some() || is_active, sweep) {
                     (true, Some(sweep)) => {
                         let progress =
                             sweep_progress(elapsed, *offset_ms, sweep.lead_ms, sweep.duration_ms);
@@ -782,16 +891,19 @@ impl Renderer {
                         {
                             (active, None, 1.0)
                         } else if front > 0.0 {
-                            (inactive, Some((sweep, front)), 0.0)
+                            (inactive, Some((Some(sweep), front)), 0.0)
                         } else {
                             (inactive, None, 0.0)
                         }
                     }
-                    (true, None) if *offset_ms <= scene.highlighted_through_ms => {
-                        (active, None, 1.0)
-                    }
+                    (true, None) if *offset_ms <= highlighted_through => (active, None, 1.0),
                     _ if self.playback.unsynced => (active, None, 1.0),
                     _ => (inactive, None, 0.0),
+                };
+                let (ink, swipe) = if level < 1.0 && (lit > 0.0 || swipe.is_some()) {
+                    (inactive, Some(swipe.unwrap_or((None, 1.0))))
+                } else {
+                    (ink, swipe)
                 };
                 let lift = lift_progress(elapsed, *offset_ms, *lift_duration_ms, self.lift_easing);
                 let lift_px = self.lift_distance * f64::from(lift * remaining * scale);
@@ -821,19 +933,21 @@ impl Renderer {
                     let y = (y + glyph.y + dy) as usize;
                     if x < width && y < self.viewport.height as usize && src.a() != 0 {
                         let (src, opacity, lit) = if let Some((sweep, front)) = swipe {
-                            let local = if sweep.advance == 0.0 {
-                                0.0
-                            } else {
-                                ((x as f32 + 0.5 - x_origin - sweep.x * scale)
-                                    / (sweep.advance * scale))
-                                    .clamp(0.0, 1.0)
+                            let lit = match sweep {
+                                None => front,
+                                Some(sweep) if sweep.whole_span => front,
+                                Some(sweep) => {
+                                    let local = if sweep.advance == 0.0 {
+                                        0.0
+                                    } else {
+                                        ((x as f32 + 0.5 - x_origin - sweep.x * scale)
+                                            / (sweep.advance * scale))
+                                            .clamp(0.0, 1.0)
+                                    };
+                                    (front - local * sweep.cluster_chars).clamp(0.0, 1.0)
+                                }
                             };
-                            let lit = if sweep.whole_span {
-                                front
-                            } else {
-                                (front - local * sweep.cluster_chars).clamp(0.0, 1.0)
-                            };
-                            let weight = (lit * 256.0).round() as u32;
+                            let weight = (lit * level * 256.0).round() as u32;
                             let from_weight = u32::from(inactive.a()) * (256 - weight);
                             let to_weight = u32::from(active.a()) * weight;
                             let total = from_weight + to_weight;
@@ -856,15 +970,19 @@ impl Renderer {
                         } else {
                             (src, ink_opacity, lit)
                         };
-                        let alpha = (u32::from(src.a()) * opacity + 127) / 255;
+                        let alpha = ((u32::from(src.a()) * opacity + 127) / 255 * fade + 128) >> 8;
                         if alpha == 0 {
                             return;
                         }
                         if glow > 0.0 {
                             let halo_coverage = if *letter_glow { lit } else { 1.0 };
-                            let halo_alpha =
-                                (f64::from(src.a()) * glow * f64::from(halo_coverage) * 0.09)
-                                    .round() as u32;
+                            let halo_alpha = (f64::from(src.a())
+                                * glow
+                                * f64::from(halo_coverage)
+                                * f64::from(fade)
+                                / 256.0
+                                * 0.09)
+                                .round() as u32;
                             if halo_alpha > 0 {
                                 for yy in y.saturating_sub(1)
                                     ..=(y + 1).min(self.viewport.height as usize - 1)
@@ -893,6 +1011,10 @@ impl Renderer {
             }
         }
     }
+}
+
+fn cue_scale(focus: f32) -> f32 {
+    INACTIVE_SCALE + (1.0 - INACTIVE_SCALE) * focus
 }
 
 fn scroll_motions(cues: &[Keyframe], theme: &Theme, playback: &Playback) -> Vec<ScrollMotion> {
@@ -1091,13 +1213,88 @@ mod tests {
         let during = renderer.scene_at(Duration::from_millis(1_700));
         assert_eq!(during.active_cue, Some(0));
         assert!(renderer.cue_scroll(during, 2) > renderer.cue_scroll(during, 0));
-        let settled = renderer.scene_at(Duration::from_millis(2_100));
-        assert!(settled.glide.is_none());
+        // The furthest line trails the lead by the full stagger before it settles.
+        let settled = renderer.scene_at(Duration::from_millis(2_400));
+        assert!(settled.scroll_time_ms.is_none());
         assert_eq!(settled.scroll, renderer.cues[2].target as f32);
         assert_eq!(
             renderer.next_update(Duration::from_millis(1_599)),
             Some(Duration::from_millis(1_600))
         );
+    }
+
+    fn five_lines() -> Timeline {
+        Timeline::parse("[00:00]One\n[00:01]Two\n[00:02]Three\n[00:03]Four\n[00:04]Five")
+    }
+
+    #[test]
+    fn scroll_cascades_past_the_outgoing_line_and_settles_together() {
+        let timeline = five_lines();
+        let staggered = Renderer::new(&timeline, THEME_VIEWPORT, &Theme::default(), []).unwrap();
+        let together = Renderer::new(
+            &timeline,
+            THEME_VIEWPORT,
+            &Theme {
+                scroll_stagger_ms: 0,
+                ..Theme::default()
+            },
+            [],
+        )
+        .unwrap();
+        let during = Duration::from_millis(1_100);
+        let (scene, flat) = (staggered.scene_at(during), together.scene_at(during));
+        for cue in 0..5 {
+            assert_eq!(together.cue_scroll(flat, cue), flat.scroll);
+        }
+        // The outgoing line leads, and each line past it trails a little further.
+        assert_eq!(staggered.cue_scroll(scene, 0), flat.scroll);
+        let lag = |cue| flat.scroll - staggered.cue_scroll(scene, cue);
+        assert!(lag(1) > 0.0 && lag(2) > lag(1) && lag(3) > lag(2));
+        // The trailing lines keep frames coming after the lead lands.
+        let trailing = Duration::from_millis(1_700);
+        assert!(together.scene_at(trailing).scroll_time_ms.is_none());
+        assert_eq!(staggered.next_update(trailing), Some(trailing));
+        let settled = staggered.scene_at(Duration::from_millis(1_850));
+        assert!(settled.scroll_time_ms.is_none());
+        assert_eq!(settled.scroll, staggered.cues[1].target as f32);
+    }
+
+    #[test]
+    fn active_line_rises_and_distant_lines_fade() {
+        let timeline = five_lines();
+        let mut styled = Renderer::new(&timeline, THEME_VIEWPORT, &Theme::default(), []).unwrap();
+        let mut plain = Renderer::new(
+            &timeline,
+            THEME_VIEWPORT,
+            &Theme {
+                active_line_lift_px: 0.0,
+                distance_fade: 0.0,
+                ..Theme::default()
+            },
+            [],
+        )
+        .unwrap();
+        let settled = Duration::from_millis(3_900);
+        let brightness = |renderer: &mut Renderer, cue| {
+            let frame = renderer.frame_at(settled).rgba.to_vec();
+            let bounds = renderer.visible_cues().find(|b| b.cue == cue).unwrap();
+            let row = THEME_VIEWPORT.width as usize * 4;
+            let band = &frame[bounds.y as usize * row..(bounds.y + bounds.height) as usize * row];
+            let background = frame[0];
+            let ink = band
+                .chunks_exact(4)
+                .map(|p| u64::from(p[0].saturating_sub(background)));
+            (bounds, ink.sum::<u64>())
+        };
+        let (lifted, _) = brightness(&mut styled, 3);
+        let (resting, _) = brightness(&mut plain, 3);
+        assert!(styled.line_lift > 0.0);
+        assert!((resting.y - lifted.y - styled.line_lift).abs() < 1e-3);
+        // Three lines above the focus, the first cue is dimmer but still in place.
+        let (faded, dim) = brightness(&mut styled, 0);
+        let (full, bright) = brightness(&mut plain, 0);
+        assert_eq!(faded.y, full.y);
+        assert!(dim * 10 < bright * 9, "{dim} vs {bright}");
     }
 
     #[test]
@@ -1273,22 +1470,19 @@ mod tests {
             renderer.frame_at(Duration::from_secs_f64(f64::from(i) / 60.0));
         }
         assert_eq!(renderer.frame_at(at(1999)).active_cue, Some(1));
+        // Lit text is much brighter than the inactive color's red channel of 0x76.
+        let lit = |rgba: &[u8]| rgba.chunks_exact(4).any(|pixel| pixel[0] > 200);
         let frame = renderer.frame_at(at(2133));
         assert_eq!(frame.active_cue, Some(4));
         let pixels = frame.rgba.to_vec();
-        assert!(
-            pixels
-                .chunks_exact(4)
-                .any(|pixel| pixel == [247, 240, 224, 255])
-        );
+        let frame = renderer.frame_at(at(2400));
+        assert_eq!(frame.active_cue, Some(5));
+        assert!(lit(frame.rgba));
         let frame = renderer.frame_at(at(2650));
         assert_eq!(frame.active_cue, None);
-        assert!(
-            !frame
-                .rgba
-                .chunks_exact(4)
-                .any(|pixel| pixel == [247, 240, 224, 255])
-        );
+        // The departing cue dims over the focus transition instead of snapping.
+        assert!(lit(frame.rgba));
+        assert!(!lit(renderer.frame_at(at(3200)).rgba));
         assert_eq!(renderer.frame_at(at(2133)).rgba, pixels);
     }
 
@@ -1306,7 +1500,7 @@ mod tests {
         assert_eq!(before.x, 64.0);
         assert!(before.height >= 2.0 * renderer.line_height * INACTIVE_SCALE - 0.001);
 
-        renderer.frame_at(at(1400));
+        renderer.frame_at(at(1700));
         let during = renderer
             .visible_cues()
             .find(|bounds| bounds.cue == 1)
@@ -1329,12 +1523,13 @@ mod tests {
         let at = Duration::from_millis;
         assert_eq!(renderer.next_update(at(0)), Some(at(400)));
         assert_eq!(renderer.next_update(at(400)), Some(at(400)));
-        assert_eq!(renderer.next_update(at(560)), Some(at(1200)));
+        assert_eq!(renderer.next_update(at(900)), Some(at(1200)));
         assert_eq!(renderer.next_update(at(1201)), Some(at(1201)));
-        assert_eq!(renderer.next_update(at(1450)), Some(at(2000)));
+        // Lines below the new focus follow the scroll after their stagger delay.
+        assert_eq!(renderer.next_update(at(1900)), Some(at(1900)));
         assert_eq!(renderer.next_update(at(6000)), None);
-        assert!(renderer.frame_at(at(1500)).redrawn);
-        assert!(!renderer.frame_at(at(1501)).redrawn);
+        assert!(renderer.frame_at(at(900)).redrawn);
+        assert!(!renderer.frame_at(at(901)).redrawn);
     }
 
     #[test]
@@ -1490,10 +1685,10 @@ mod tests {
         assert_ne!(outgoing.rgba, still.frame_at(at(480)).rgba);
         assert_eq!(renderer.next_update(at(480)), Some(at(480)));
         assert_eq!(
-            renderer.frame_at(at(700)).rgba,
-            still.frame_at(at(700)).rgba
+            renderer.frame_at(at(1300)).rgba,
+            still.frame_at(at(1300)).rgba
         );
-        assert_eq!(renderer.next_update(at(700)), None);
+        assert_eq!(renderer.next_update(at(1300)), None);
         let stage =
             Renderer::new_with_layout(&timeline, viewport, &theme, [], Layout::Stage).unwrap();
         assert_eq!(stage.next_update(at(480)), Some(at(2450)));
@@ -1629,7 +1824,11 @@ mod tests {
 
     #[test]
     fn fast_cues_preserve_momentum_and_settle_at_the_latest_target() {
-        let renderer = fixture(&Theme::default());
+        // The settled check needs the lead to land before the break at 2.65 s.
+        let renderer = fixture(&Theme {
+            scroll_duration_ms: 250,
+            ..Theme::default()
+        });
         for next in 3..=5 {
             let scroll = &renderer.scrolls[next];
             let previous = renderer.scrolls[next - 1]

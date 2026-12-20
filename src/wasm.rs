@@ -8,8 +8,8 @@ use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, ImageData};
 use crate::{
     Cue, Diagnostic, Layout, Lyric, LyricFormat, Renderer, Theme, Timeline, Viewport,
     playback::{
-        INACTIVE_SCALE, Playback, Spring, focus_duration, glow_progress, lift_progress,
-        motion_remaining, sweep_progress,
+        INACTIVE_SCALE, Playback, STAGGER_LINES, Spring, distance_opacity, focus_duration,
+        glow_progress, lift_progress, motion_remaining, stagger_delay, sweep_progress,
     },
 };
 
@@ -257,7 +257,8 @@ pub struct PlaybackTimeline {
     credits: Option<Cue>,
     theme: Theme,
     scrolls: Vec<(i64, usize)>,
-    spring: Spring,
+    /// Recent scroll motions, oldest first, so trailing lines can replay them after a delay.
+    springs: Vec<Spring>,
 }
 
 #[wasm_bindgen]
@@ -288,7 +289,7 @@ impl PlaybackTimeline {
             credits,
             theme,
             scrolls,
-            spring: Spring::default(),
+            springs: Vec::new(),
         })
     }
 
@@ -445,12 +446,69 @@ impl PlaybackTimeline {
 
     #[wasm_bindgen(js_name = setScrollTarget)]
     pub fn set_scroll_target(&mut self, now: f64, target: f64, duration_ms: f64) {
-        self.spring = Spring::new(now, duration_ms, target, self.spring.sample(now));
+        let state = self
+            .spring_at(now)
+            .map_or((target, 0.0), |spring| spring.sample(now));
+        if duration_ms == 0.0 {
+            // A jump has no motion for trailing lines to replay.
+            self.springs.clear();
+        }
+        // Keep every motion that a line trailing by the longest delay can still be replaying.
+        let horizon = now - duration_ms - self.max_stagger_ms();
+        let keep = self
+            .springs
+            .partition_point(|spring| spring.start_ms() <= horizon)
+            .saturating_sub(1);
+        self.springs.drain(..keep);
+        self.springs
+            .push(Spring::new(now, duration_ms, target, state));
     }
 
+    /// Scroll position, in cues, of the motion as it stood at a time. Lines that trail the
+    /// motion ask for an earlier time.
     #[wasm_bindgen(js_name = scrollPositionAt)]
     pub fn scroll_position_at(&self, now: f64) -> f64 {
-        self.spring.sample(now).0
+        self.spring_at(now)
+            .or(self.springs.first())
+            .map_or(0.0, |spring| spring.sample(now).0)
+    }
+
+    /// One for forward motion, minus one for backward motion, or zero at rest.
+    #[wasm_bindgen(js_name = scrollDirection)]
+    pub fn scroll_direction(&self) -> f64 {
+        self.springs.last().map_or(0.0, Spring::direction)
+    }
+
+    /// Delay in milliseconds before a line this many cues past the lead position follows it.
+    #[wasm_bindgen(js_name = staggerDelay)]
+    pub fn stagger_delay(&self, lines_behind: f64) -> f64 {
+        stagger_delay(self.stagger_ms(), lines_behind)
+    }
+
+    #[wasm_bindgen(js_name = maxStaggerDelay)]
+    pub fn max_stagger_ms(&self) -> f64 {
+        stagger_delay(self.stagger_ms(), STAGGER_LINES)
+    }
+
+    /// Opacity of a line this many cues from the focus position.
+    #[wasm_bindgen(js_name = distanceOpacity)]
+    pub fn distance_opacity(&self, lines: f32) -> f32 {
+        distance_opacity(self.theme.distance_fade, lines)
+    }
+
+    fn stagger_ms(&self) -> f64 {
+        if self.scrolls.is_empty() {
+            0.0
+        } else {
+            f64::from(self.theme.scroll_stagger_ms)
+        }
+    }
+
+    fn spring_at(&self, now: f64) -> Option<&Spring> {
+        let index = self
+            .springs
+            .partition_point(|spring| spring.start_ms() <= now);
+        self.springs[..index].last()
     }
 
     #[wasm_bindgen(js_name = focusDuration)]

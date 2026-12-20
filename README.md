@@ -220,8 +220,8 @@ arpeggio-lyrics {
 `--arpeggio-target-scroll-pos-ratio` sets `focus_position`. It ranges from 0 at
 the top to 1 at the bottom and defaults to 0.4. `--arpeggio-line-scroll-duration`
 sets the scroll duration. It accepts a non-negative CSS time in `ms` or `s`
-and defaults to 250ms. Use `0ms` for instant scrolling. For a duration that
-varies per line, use `calc(250ms + 30ms * distance)`. Arpeggio substitutes each
+and defaults to 520ms. Use `0ms` for instant scrolling. For a duration that
+varies per line, use `calc(520ms + 30ms * distance)`. Arpeggio substitutes each
 line's absolute cue distance from the target line for `distance` before the
 browser evaluates the calculation. `scroll_duration_ms` in `view.theme`
 overrides the CSS duration, including a distance formula. In JSON, use
@@ -267,6 +267,16 @@ scales with the actual text size. The easing is `ease_out`, `ease_in_out`, or `l
 `syllable_lift_px` to zero to disable the lift. The web component also disables
 the lift when the browser requests reduced motion.
 
+A cue change ripples down the scroll view. The outgoing line leads, and each line
+further along trails it by `scroll_stagger_ms`, up to eight lines. Set it to zero
+to move every line together. As a cue comes into focus it grows to full size,
+rises by `active_line_lift_px` (measured like the syllable lift), and brightens.
+The outgoing cue shrinks, settles and dims back to the inactive color over the
+same ease-out transition. `distance_fade` dims lines with their distance from
+the focus line, from `0` for no fade to `1` for lines that fade out. The web
+component turns off the stagger and both lifts when the browser requests
+reduced motion.
+
 The highlight sweeps through each timed span in reading order. It follows the
 span's timing and also works with the lift turned off. A single-word line
 with only a start timestamp reaches full brightness within 330 ms.
@@ -280,7 +290,10 @@ with only a start timestamp reaches full brightness within 330 ms.
   "inactive_color": "#76716a",
   "background": "#191815",
   "focus_position": 0.4,
-  "scroll_duration_ms": 250,
+  "scroll_duration_ms": 520,
+  "scroll_stagger_ms": 36,
+  "active_line_lift_px": 5,
+  "distance_fade": 0.5,
   "syllable_lift_px": 3.6,
   "syllable_lift_duration_ms": 1000,
   "syllable_lift_easing": "ease_out"

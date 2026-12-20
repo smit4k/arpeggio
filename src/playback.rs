@@ -3,6 +3,10 @@ use std::ops::Range;
 use crate::{Cue, Layout, Theme, Timeline, lrc::LYRIC_TAIL_MS};
 
 pub(crate) const INACTIVE_SCALE: f32 = 0.97;
+/// Lines further than this from the line leading a scroll share its longest delay.
+pub(crate) const STAGGER_LINES: f64 = 8.0;
+/// Lines start fading one line from the focus and reach full fade this many lines further.
+const FADE_LINES: f32 = 4.0;
 
 #[derive(Default)]
 pub(crate) struct Spring {
@@ -27,6 +31,17 @@ impl Spring {
             start_ms,
             velocity,
         }
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), expect(dead_code))]
+    pub fn start_ms(&self) -> f64 {
+        self.start_ms
+    }
+
+    /// The direction of travel, which decides which side of the focus trails the motion.
+    #[cfg_attr(not(target_arch = "wasm32"), expect(dead_code))]
+    pub fn direction(&self) -> f64 {
+        (self.target - self.start).signum()
     }
 
     pub fn moving(&self, now: f64) -> bool {
@@ -67,7 +82,31 @@ pub(crate) fn motion_remaining(elapsed_ms: f64, duration_ms: f64) -> f32 {
 }
 
 pub(crate) fn focus_duration(duration_ms: f64) -> f64 {
-    duration_ms.min(160.0)
+    duration_ms.min(420.0)
+}
+
+/// How far a cue has come into focus, from zero to one. Both directions ease out so the line
+/// responds at once on a cue change and settles softly.
+pub(crate) fn focus_progress(since_start_ms: f64, since_end_ms: f64, duration_ms: f64) -> f32 {
+    if duration_ms == 0.0 {
+        return f32::from(since_start_ms >= 0.0 && since_end_ms < 0.0);
+    }
+    let ease = |elapsed: f64| {
+        crate::Easing::EaseOut.sample((elapsed / duration_ms).clamp(0.0, 1.0) as f32)
+    };
+    ease(since_start_ms) * (1.0 - ease(since_end_ms))
+}
+
+/// Delay before a line follows a scroll, from its distance in lines past the line at the lead
+/// position, measured in the direction of travel.
+pub(crate) fn stagger_delay(stagger_ms: f64, lines_behind: f64) -> f64 {
+    stagger_ms * lines_behind.clamp(0.0, STAGGER_LINES)
+}
+
+/// Opacity of a line from its distance, in lines, to the focus position.
+pub(crate) fn distance_opacity(fade: f32, lines: f32) -> f32 {
+    let t = ((lines.abs() - 1.0) / FADE_LINES).clamp(0.0, 1.0);
+    1.0 - fade * t * t * (3.0 - 2.0 * t)
 }
 
 pub(crate) struct Playback {

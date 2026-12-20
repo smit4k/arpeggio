@@ -55,6 +55,14 @@ pub struct Theme {
     pub scroll_duration_ms: u32,
     /// Extra milliseconds per cue of distance from the scroll target.
     pub scroll_duration_per_line_ms: u32,
+    /// Delay in milliseconds between neighboring lines as a scroll cascades away from the
+    /// line leading the motion. Zero moves every line together.
+    pub scroll_stagger_ms: u32,
+    /// Distance in pixels, at the default text size of 72, that the active line rises as it
+    /// comes into focus. Zero disables the rise.
+    pub active_line_lift_px: f32,
+    /// How much lines fade as they move away from the focus line, from zero (no fade) to one.
+    pub distance_fade: f32,
     pub disable_richsync: bool,
     /// Explicitly show or hide credits. Omission preserves the original view.
     pub hide_credits: Option<bool>,
@@ -86,8 +94,11 @@ impl Default for Theme {
             inactive_color: "#76716a".into(),
             background: "#191815".into(),
             focus_position: 0.4,
-            scroll_duration_ms: 250,
+            scroll_duration_ms: 520,
             scroll_duration_per_line_ms: 0,
+            scroll_stagger_ms: 36,
+            active_line_lift_px: 5.0,
+            distance_fade: 0.5,
             disable_richsync: false,
             hide_credits: None,
             long_word_threshold_ms: None,
@@ -113,6 +124,12 @@ impl Theme {
             ("line_spacing", self.line_spacing, 1.0..=4.0),
             ("focus_position", self.focus_position, 0.0..=1.0),
             ("syllable_lift_px", self.syllable_lift_px, 0.0..=f32::MAX),
+            (
+                "active_line_lift_px",
+                self.active_line_lift_px,
+                0.0..=f32::MAX,
+            ),
+            ("distance_fade", self.distance_fade, 0.0..=1.0),
         ] {
             if !range.contains(&value) {
                 return Err(RenderError::Theme(name));

@@ -36,15 +36,24 @@ const css = `
   }
   .dom-lyrics .dom-cue:disabled { opacity: 1; }
   .dom-cue[aria-current], .dom-cue[data-bright] { color: var(--dom-active); }
+  .dom-lyrics[data-scale] .dom-cue[data-stagger] { will-change: translate, opacity; }
   .dom-lyrics button.dom-cue:not(:disabled):hover { background: #ffffff12; }
   .dom-lyrics[data-scale] .dom-cue {
-    transform: scale(var(--dom-inactive-scale));
+    transform: translateY(0) scale(var(--dom-inactive-scale));
     transform-origin: left center;
   }
   .dom-lyrics[data-scale] .dom-cue[aria-current],
-  .dom-lyrics[data-scale] .dom-cue[data-bright] { transform: scale(1); }
+  .dom-lyrics[data-scale] .dom-cue[data-bright] {
+    /* The active line rises a little as it comes into focus. */
+    transform: translateY(calc(-1em * var(--dom-active-lift, 0))) scale(1);
+  }
+  /* CSS ease-out matches the renderer's focus curve: quick to respond, soft to settle. */
   .dom-lyrics[data-animate] .dom-cue {
-    transition: transform var(--dom-focus-duration) cubic-bezier(0.3333, 0, 0.6667, 1);
+    transition: transform var(--dom-focus-duration) cubic-bezier(0, 0, 0.58, 1),
+      color var(--dom-focus-duration) cubic-bezier(0, 0, 0.58, 1);
+  }
+  .dom-lyrics[data-animate] .dom-run[data-fading] {
+    transition: color var(--dom-focus-duration) cubic-bezier(0, 0, 0.58, 1);
   }
   .dom-line { display: block; }
   .dom-line[data-timed] { font-variant-ligatures: no-common-ligatures; }
@@ -138,6 +147,7 @@ export class DomLyricsView {
   #scrollEnd = -Infinity;
   #scrolling = false;
   #position = 0;
+  #direction = 0;
   #offset = 0;
   #size = [];
   #seek;
@@ -166,6 +176,7 @@ export class DomLyricsView {
       root.dataset.scale = "";
       this.#settleDuration = this.#duration(1);
       root.style.setProperty("--dom-inactive-scale", inactive_scale);
+      root.style.setProperty("--dom-active-lift", theme.active_line_lift_px / 72);
       root.style.setProperty("--dom-focus-duration", `${state.focusDuration(this.#settleDuration)}ms`);
     }
     root.innerHTML = `<style>${css}</style><div class="dom-track" part="track"></div>
@@ -219,6 +230,7 @@ export class DomLyricsView {
   }
 
   get scrolling() { return this.#scrolling || this.#departures.size > 0; }
+  get #staggered() { return !this.#stage && !this.#unsynced; }
   get hasFocus() { return this.#root.contains(this.#root.getRootNode().activeElement); }
   get info() {
     const cues = this.#cues.filter((cue) => !cue.credits);
@@ -267,8 +279,12 @@ export class DomLyricsView {
       const distance = Math.round(Math.abs(target - previous));
       const duration = animate && !jump && !this.#stage && !this.#unsynced
         && (this.#scrolling || previous !== target) ? this.#duration(distance) : 0;
-      if (target !== this.#target || this.#scrolling) this.#state.setScrollTarget(now, target, duration);
-      this.#scrollEnd = now + duration;
+      if (target !== this.#target || this.#scrolling) {
+        this.#state.setScrollTarget(now, target, duration);
+        this.#direction = Math.sign(target - previous);
+      }
+      // Lines that trail the lead keep moving until their own delay has passed.
+      this.#scrollEnd = now + duration + (duration && this.#staggered ? this.#state.maxStaggerDelay() : 0);
       this.#target = target;
     }
     this.#scrolling = now < this.#scrollEnd;
@@ -306,6 +322,7 @@ export class DomLyricsView {
       this.#track.style.transform = `translateY(${offset}px)`;
       this.#offset = offset;
     }
+    if (this.#staggered) this.#placeCues(focus, now, moved || windowChanged || layoutMeasured || relayout);
     if (moved || windowChanged || layoutMeasured || relayout || this.#canSeek !== canSeek) this.#updateControls(canSeek, height);
     this.#highlight(active, state, windowChanged, reduceMotion, animateFocus ? now : undefined);
 
@@ -314,6 +331,32 @@ export class DomLyricsView {
       next: this.scrolling ? timeMs : next,
       box: this.#stage && active >= 0 ? this.#boundsFor(active) : null,
     };
+  }
+
+  // Each cue replays the lead scroll after a delay that grows with its distance behind the lead,
+  // and fades with its distance from the focus line.
+  #placeCues(focus, now, changed) {
+    if (!this.#scrolling && !changed) return;
+    const pitch = this.#lineHeight + this.#gap;
+    for (const [index, node] of this.#nodes) {
+      let shift = 0;
+      if (this.#scrolling) {
+        const delay = this.#state.staggerDelay((index - this.#position) * this.#direction);
+        if (delay > 0) shift = this.#center(this.#position) - this.#center(this.#state.scrollPositionAt(now - delay));
+      }
+      shift = Math.round(shift * 100) / 100;
+      if (shift !== node.shift) {
+        node.shift = shift;
+        node.element.style.translate = shift ? `0 ${shift}px` : "";
+        node.element.toggleAttribute("data-stagger", this.#scrolling);
+      }
+      const center = this.#offsets[index] + this.#height(index) / 2 + this.#offset + shift - focus;
+      const opacity = Math.round(this.#state.distanceOpacity(center / pitch) * 1_000) / 1_000;
+      if (opacity !== node.opacity) {
+        node.opacity = opacity;
+        node.element.style.opacity = opacity === 1 ? "" : opacity;
+      }
+    }
   }
 
   visibleCueBounds() {
@@ -611,6 +654,8 @@ export class DomLyricsView {
         const runs = [];
         for (const run of previous.spans) {
           if (!run) continue;
+          // A lit syllable dims with the rest of the line instead of snapping back.
+          if (run.span.dataset.fill === "full") run.span.dataset.fading = "";
           delete run.span.dataset.fill;
           run.highlight = undefined;
           if (run.lift || run.glow) runs.push(run);
@@ -619,6 +664,7 @@ export class DomLyricsView {
       }
       const node = this.#nodes.get(active);
       if (node) {
+        for (const run of node.spans) run?.span.removeAttribute("data-fading");
         if (this.#cues[active].credits) node.element.dataset.bright = "";
         else {
           node.element.setAttribute("aria-current", "true");
