@@ -112,14 +112,16 @@ async function checkMotion(page, view) {
     element.theme = {
       active_color: "#ffffff", inactive_color: "#ffffff", syllable_lift_px: 7.2, syllable_lift_easing: "linear",
     };
-    element.lyrics = [{ text: "Moon", startMs: 0, endMs: 2_000 }];
+    element.lyrics = [{ text: "Moon stars", startMs: 0, endMs: 2_000, syllables: [
+      { byteStart: 0, offsetMs: 0 }, { byteStart: 5, offsetMs: 1_000 },
+    ] }];
   });
   const paintAt = async (seconds) => {
     await view.evaluate((element, time) => { element.currentTime = time; }, seconds);
     await page.waitForFunction((progress) => {
-      const line = document.querySelector("arpeggio-lyrics").shadowRoot.querySelector("[data-stage] .dom-line");
-      return Math.abs(line?.getAnimations()[0]?.currentTime - progress) < 1e-6;
-    }, seconds / 2);
+      const run = document.querySelector("arpeggio-lyrics").shadowRoot.querySelector("[data-stage] .dom-run");
+      return Math.abs(run?.getAnimations()[0]?.currentTime - progress) < 1e-6;
+    }, seconds);
     return view.screenshot();
   };
   const first = await paintAt(.128);

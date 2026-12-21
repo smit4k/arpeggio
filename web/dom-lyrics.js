@@ -1,5 +1,9 @@
 const bundledFonts = new WeakMap();
 let fontId = 0;
+// A slight depth under perspective keeps Gecko from snapping lifted text to device pixels.
+const liftProjection = globalThis.CSS?.supports("-moz-appearance", "none")
+  ? "perspective(500px) translateZ(0.001px)"
+  : "skewX(0.001deg)";
 
 const css = `
   .dom-lyrics {
@@ -714,10 +718,9 @@ export class DomLyricsView {
       const distance = this.#theme.syllable_lift_px / 72;
       if (run.floatTarget) {
         if (!run.float) {
-          // The tiny horizontal shear keeps fractional translations from snapping to whole pixels.
           run.float = run.floatTarget.animate([
-            { transform: "translate3d(0, 0, 0) skewX(0.001deg)" },
-            { transform: `translate3d(0, ${-distance}em, 0) skewX(0.001deg)` },
+            { transform: `translate3d(0, 0, 0) ${liftProjection}` },
+            { transform: `translate3d(0, ${-distance}em, 0) ${liftProjection}` },
           ], { duration: 1, fill: "both", composite: "add" });
           run.float.pause();
         }
