@@ -143,7 +143,10 @@ text, or `Timeline::from_lyrics` for structured input. Use
 ### DOM backend preview
 
 After building the web bundle, serve the repository root and open
-[`web/demo.html`](web/demo.html) to play or scrub the syllable-timed fixture.
+[`web/demo.html`](web/demo.html) to play the syllable-timed sample or click a
+lyric to seek. Use **Upload lyrics** to open an LRC, TTML, SRT, or QRC file and
+**Upload song** to sync the lyrics to a local audio file. Both files stay in the
+browser.
 
 Set `backend="dom"` or `view.backend = "dom"` to render browser text. The default
 backend is `canvas`. Both backends accept the same lyrics, clocks, layouts, events,
